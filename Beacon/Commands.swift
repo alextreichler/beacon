@@ -233,7 +233,7 @@ final class CommandProvider {
                 subtitle: "Beacon needs it to see and close other apps' windows. Press Return to open the setting.",
                 actionTitle: "Open Settings", keepsOpen: false
             ) {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility") {
                     NSWorkspace.shared.open(url)
                 }
             })
