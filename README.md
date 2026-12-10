@@ -14,7 +14,7 @@ Requires macOS 14 or later.
 Beacon is built from source. You need Apple's command-line developer tools (`xcode-select --install`).
 
 ```sh
-git clone https://github.com/OWNER/beacon.git
+git clone https://github.com/alextreichler/beacon.git
 cd beacon
 make install
 open /Applications/Beacon.app
