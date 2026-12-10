@@ -18,7 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var launcher = LauncherPanelController(indexer: indexer)
     private var hotkey: HotkeyManager?
     private var doubleTap: ModifierDoubleTap?
+    private var doubleTapActive = false
     private var statusItem: NSStatusItem?
+    private var showItem: NSMenuItem?
+    private lazy var settings = makeSettings()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installEditMenu()
@@ -27,25 +30,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         indexer.onChange = { [weak self] in self?.launcher.indexDidChange() }
         indexer.start()
 
-        let hotkey = HotkeyManager { [weak self] in self?.launcher.toggle() }
-        let status = hotkey.register()
-        if status != noErr {
-            NSLog("Beacon: could not register the Option+Space hotkey (OSStatus %d); use the menu bar item instead", status)
+        if !registerHotkey(Preferences.hotkey) {
+            NSLog("Beacon: could not register the hotkey %@; choose another in Settings", Preferences.hotkey.displayString)
         }
-        self.hotkey = hotkey
-
-        let doubleTap = ModifierDoubleTap(modifier: .command) { [weak self] in self?.launcher.toggle() }
-        if !doubleTap.start() {
-            NSLog("Beacon: double-tap Command is off until Beacon is allowed under Privacy & Security > Accessibility; relaunch after granting")
+        if !startDoubleTap(Preferences.doubleTap) {
+            NSLog("Beacon: double-tap is off until Beacon is allowed under Privacy & Security > Accessibility; relaunch after granting")
         }
-        self.doubleTap = doubleTap
 
-        // Development aid: `Beacon --show [query]` opens the launcher straight
-        // away, optionally with a query already typed.
+        // Development aids: `Beacon --show [query]` opens the launcher straight
+        // away, optionally with a query already typed; `--settings` opens Settings.
         let arguments = CommandLine.arguments
         if let flag = arguments.firstIndex(of: "--show") {
             launcher.show(query: arguments.dropFirst(flag + 1).first ?? "")
         }
+        if arguments.contains("--settings") { showSettings() }
+        #if SELFTEST
+        if arguments.contains("--selftest") { SelfTest.run(launcher) }
+        #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -58,6 +59,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launcher.show()
     }
 
+    @objc private func showSettings() {
+        settings.show(doubleTapActive: doubleTapActive)
+    }
+
+    // MARK: Hotkeys
+
+    /// Replaces the registered hotkey. Returns false if macOS refused it, in
+    /// which case nothing is registered.
+    private func registerHotkey(_ choice: Hotkey) -> Bool {
+        hotkey?.unregister()
+        let manager = HotkeyManager(keyCode: Int(choice.keyCode), modifiers: Int(choice.modifiers)) { [weak self] in
+            self?.launcher.toggle()
+        }
+        hotkey = manager
+        return manager.register() == noErr
+    }
+
+    /// Replaces the double-tap monitor. Returns true when the choice is in
+    /// effect (including "off"), false when it is waiting on Accessibility access.
+    private func startDoubleTap(_ choice: DoubleTapKey) -> Bool {
+        doubleTap?.stop()
+        doubleTap = nil
+        doubleTapActive = false
+        guard let flag = choice.flag else { return true }
+        let monitor = ModifierDoubleTap(modifier: flag) { [weak self] in self?.launcher.toggle() }
+        doubleTap = monitor
+        doubleTapActive = monitor.start()
+        return doubleTapActive
+    }
+
+    private func makeSettings() -> SettingsWindowController {
+        let settings = SettingsWindowController()
+        settings.onRecordingChange = { [weak self] recording in
+            guard let self else { return }
+            // Off while the user presses keys to record; back on if they cancel.
+            if recording { hotkey?.unregister() } else { _ = registerHotkey(Preferences.hotkey) }
+        }
+        settings.onHotkeyChange = { [weak self] choice in
+            guard let self else { return false }
+            guard registerHotkey(choice) else {
+                _ = registerHotkey(Preferences.hotkey)   // fall back to the one that worked
+                return false
+            }
+            Preferences.hotkey = choice
+            updateShowItemTitle()
+            return true
+        }
+        settings.onDoubleTapChange = { [weak self] choice in
+            guard let self else { return false }
+            Preferences.doubleTap = choice
+            return startDoubleTap(choice)
+        }
+        return settings
+    }
+
+    private func updateShowItemTitle() {
+        showItem?.title = "Show Launcher (\(Preferences.hotkey.displayString))"
+    }
+
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let image = NSImage(systemSymbolName: "light.beacon.max", accessibilityDescription: "Beacon")
@@ -66,10 +126,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.image = image
 
         let menu = NSMenu()
-        let show = NSMenuItem(title: "Show Launcher", action: #selector(showLauncher), keyEquivalent: " ")
-        show.keyEquivalentModifierMask = .option   // displays the hotkey as a hint
+        let show = NSMenuItem(title: "", action: #selector(showLauncher), keyEquivalent: "")
         show.target = self
         menu.addItem(show)
+        showItem = show
+        updateShowItemTitle()
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Beacon", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu

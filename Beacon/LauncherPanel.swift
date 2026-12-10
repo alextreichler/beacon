@@ -6,7 +6,10 @@ private enum Layout {
     static let rowHeight: CGFloat = 46
     static let listPadding: CGFloat = 6
     static let iconSize: CGFloat = 32
+    /// Rows visible at once; app search never returns more than this.
     static let maxRows = 8
+    /// Browsing lists a whole folder and scrolls, up to this many entries.
+    static let browseLimit = 500
 }
 
 // MARK: - Panel
@@ -36,6 +39,16 @@ final class LauncherPanel: NSPanel {
     // Borderless windows refuse key status unless told otherwise.
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Gets every key press before the search field does. Return true to
+    /// consume it. Used for shortcuts the text system has no binding for
+    /// (Control-W, Command-Return, ...).
+    var onKeyDown: ((NSEvent) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDown?(event) == true { return }
+        super.sendEvent(event)
+    }
 }
 
 // MARK: - Controller
@@ -52,18 +65,25 @@ final class LauncherPanelController: NSObject {
     private var listHeight: NSLayoutConstraint!
 
     private var matcher = FuzzyMatcher()
+    private let browser = FileBrowser()
+    /// The current query read as a location on disk; nil when the field is empty.
+    private var browseQuery: BrowseQuery?
     private var results: [AppItem] = []
     private let icons = IconLoader()
 
     /// Top-left corner the panel hangs from; it grows downward as results appear.
     private var anchor = NSPoint.zero
     private var isHiding = false
+    /// Until this uptime, losing key focus re-focuses the panel instead of
+    /// dismissing it. See `listEntries`.
+    private var keepOpenUntil: TimeInterval = 0
 
     init(indexer: AppIndexer) {
         self.indexer = indexer
         super.init()
         buildViews()
         icons.onLoad = { [weak self] path, image in self?.showIcon(image, forPath: path) }
+        panel.onKeyDown = { [weak self] event in self?.handleShortcut(event) ?? false }
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -80,11 +100,11 @@ final class LauncherPanelController: NSObject {
 
         let width = min(Layout.width, visible.width - 40)
         anchor = NSPoint(x: visible.midX - width / 2, y: visible.maxY - visible.height * 0.25)
+        browser.invalidate()   // folders may have changed since the last time
         setQuery(query)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(searchField)
-        // Focusing selects the field's contents; put the caret after them instead.
-        searchField.currentEditor()?.selectedRange = NSRange(location: (query as NSString).length, length: 0)
+        moveCaretToEnd()
     }
 
     func hide() {
@@ -106,20 +126,56 @@ final class LauncherPanelController: NSObject {
 
     private func setQuery(_ query: String) {
         searchField.stringValue = query
+        moveCaretToEnd()
         updateResults()
     }
 
+    /// Setting the field's text (or focusing it) selects everything; typing
+    /// should continue after the text instead.
+    private func moveCaretToEnd() {
+        let length = (searchField.stringValue as NSString).length
+        searchField.currentEditor()?.selectedRange = NSRange(location: length, length: 0)
+    }
+
     private func updateResults() {
-        results = matcher.search(searchField.stringValue, in: indexer.apps, limit: Layout.maxRows)
+        let query = searchField.stringValue
+        browseQuery = BrowseQuery(query)
+        if let browseQuery, browseQuery.namesFolder {
+            // A path: list that folder.
+            results = listEntries(browseQuery, limit: Layout.browseLimit)
+        } else {
+            // A bare word: apps first, then matching entries of the home folder
+            // in whatever rows are left.
+            results = matcher.search(query, in: indexer.apps, limit: Layout.maxRows)
+            if let browseQuery, results.count < Layout.maxRows {
+                results += listEntries(browseQuery, limit: Layout.maxRows - results.count)
+            }
+        }
         tableView.reloadData()
         if !results.isEmpty {
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            tableView.scrollRowToVisible(0)
         }
         resizeToFitResults()
     }
 
+    /// Lists a folder, watching for macOS's "Beacon would like to access..."
+    /// prompt. The prompt blocks the listing until the user answers and takes
+    /// key focus away, which would normally dismiss the launcher the moment the
+    /// user clicks Allow. A listing that took human time rather than
+    /// milliseconds means that prompt was up, so the focus loss that follows
+    /// is forgiven.
+    private func listEntries(_ query: BrowseQuery, limit: Int) -> [AppItem] {
+        let started = ProcessInfo.processInfo.systemUptime
+        let entries = browser.entries(for: query, limit: limit)
+        let finished = ProcessInfo.processInfo.systemUptime
+        if finished - started > 0.3 { keepOpenUntil = finished + 1 }
+        return entries
+    }
+
     private func resizeToFitResults() {
-        let rowsHeight = CGFloat(results.count) * Layout.rowHeight
+        // Longer lists (browsing) scroll inside the same eight-row window.
+        let rowsHeight = CGFloat(min(results.count, Layout.maxRows)) * Layout.rowHeight
         listHeight.constant = rowsHeight
         separator.isHidden = results.isEmpty
         let height = Layout.searchAreaHeight
@@ -136,20 +192,96 @@ final class LauncherPanelController: NSObject {
         tableView.scrollRowToVisible(row)
     }
 
-    private func launch(row: Int) {
+    /// Return on a row: step into a folder, open anything else.
+    private func activate(row: Int) {
         guard results.indices.contains(row) else { return }
         let item = results[row]
-        hide()
-        NSWorkspace.shared.openApplication(
-            at: URL(fileURLWithPath: item.bundlePath, isDirectory: true),
-            configuration: NSWorkspace.OpenConfiguration()
-        ) { _, error in
-            if let error { NSLog("Beacon: could not open %@: %@", item.bundlePath, error.localizedDescription) }
+        let url = URL(fileURLWithPath: item.bundlePath, isDirectory: item.kind != .file)
+        switch item.kind {
+        case .folder:
+            enterOrComplete(row: row)
+        case .app:
+            hide()
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                if let error { NSLog("Beacon: could not open %@: %@", item.bundlePath, error.localizedDescription) }
+            }
+        case .file:
+            hide()
+            NSWorkspace.shared.open(url)
         }
     }
 
+    /// Command-Return on a row: show it in Finder instead of opening it.
+    private func revealInFinder(row: Int) {
+        guard results.indices.contains(row) else { return }
+        let url = URL(fileURLWithPath: results[row].bundlePath)
+        hide()
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
     @objc private func rowClicked() {
-        launch(row: tableView.clickedRow)
+        activate(row: tableView.clickedRow)
+    }
+
+    // MARK: Browsing
+
+    /// Tab / Right arrow: put the selected entry into the search field, like
+    /// shell completion. A folder gets a trailing slash, which lists it.
+    @discardableResult
+    private func enterOrComplete(row: Int) -> Bool {
+        guard let browseQuery, results.indices.contains(row), results[row].kind != .app else { return false }
+        let item = results[row]
+        setQuery(browseQuery.typedDirectory + item.name + (item.kind == .folder ? "/" : ""))
+        return true
+    }
+
+    /// Left arrow / Backspace with nothing typed after the last slash: go up
+    /// to the enclosing folder.
+    private func goUp() -> Bool {
+        guard let browseQuery, browseQuery.filter.isEmpty, caretIsAtEnd,
+              let parent = browseQuery.parent else { return false }
+        setQuery(parent)
+        return true
+    }
+
+    private var caretIsAtEnd: Bool {
+        guard let range = searchField.currentEditor()?.selectedRange else { return false }
+        return range.length == 0 && range.location == (searchField.stringValue as NSString).length
+    }
+
+    // MARK: Shortcuts
+
+    /// Terminal-style editing keys and Command-Return. Called for every key
+    /// press before the search field sees it; returns true if it was handled.
+    private func handleShortcut(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if modifiers == .command, event.keyCode == 36 {   // Return
+            revealInFinder(row: tableView.selectedRow)
+            return true
+        }
+        guard modifiers == .control,
+              let key = event.charactersIgnoringModifiers?.lowercased(),
+              let editor = searchField.currentEditor() as? NSTextView
+        else { return false }
+
+        // The field editor is a full text view, so each of these is one of its
+        // standard editing commands; they keep undo and change notifications working.
+        switch key {
+        case "w": editor.deleteWordBackward(nil)
+        case "u": editor.deleteToBeginningOfLine(nil)
+        case "k": editor.deleteToEndOfLine(nil)
+        case "a": editor.selectAll(nil)
+        case "e": editor.moveToEndOfLine(nil)
+        case "b": editor.moveBackward(nil)
+        case "f": editor.moveForward(nil)
+        case "d": editor.deleteForward(nil)
+        case "h": editor.deleteBackward(nil)
+        case "n": moveSelection(by: 1)
+        case "p": moveSelection(by: -1)
+        case "c": hide()
+        default: return false
+        }
+        return true
     }
 
     private func showIcon(_ image: NSImage, forPath path: String) {
@@ -260,9 +392,17 @@ extension LauncherPanelController: NSTextFieldDelegate {
         case #selector(NSResponder.moveUp(_:)):
             moveSelection(by: -1)
         case #selector(NSResponder.insertNewline(_:)):
-            launch(row: tableView.selectedRow)
+            activate(row: tableView.selectedRow)
         case #selector(NSResponder.cancelOperation(_:)):
             hide()
+        case #selector(NSResponder.insertTab(_:)):
+            // Never let Tab move focus out of the search field.
+            enterOrComplete(row: tableView.selectedRow)
+        case #selector(NSResponder.moveRight(_:)):
+            // Only at the end of the text; elsewhere it moves the caret as usual.
+            return caretIsAtEnd && enterOrComplete(row: tableView.selectedRow)
+        case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.deleteBackward(_:)):
+            return goUp()
         default:
             return false
         }
@@ -273,8 +413,16 @@ extension LauncherPanelController: NSTextFieldDelegate {
 // MARK: - Window
 
 extension LauncherPanelController: NSWindowDelegate {
-    /// Clicking anywhere else dismisses the launcher.
+    /// Clicking anywhere else dismisses the launcher, unless focus was only
+    /// lost to a permission prompt (see `listEntries`).
     func windowDidResignKey(_ notification: Notification) {
+        if ProcessInfo.processInfo.systemUptime < keepOpenUntil, !isHiding {
+            keepOpenUntil = 0
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(searchField)
+            moveCaretToEnd()
+            return
+        }
         hide()
     }
 }
@@ -292,8 +440,24 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
         let cell = tableView.makeView(withIdentifier: ResultCellView.reuseID, owner: nil) as? ResultCellView
             ?? ResultCellView()
         let item = results[row]
-        cell.titleLabel.stringValue = item.name
-        cell.subtitleLabel.stringValue = (item.bundlePath as NSString).abbreviatingWithTildeInPath
+        if item.kind == .app {
+            cell.titleLabel.stringValue = item.name
+            cell.subtitleLabel.stringValue = (item.bundlePath as NSString).abbreviatingWithTildeInPath
+            cell.subtitleLabel.font = .systemFont(ofSize: 11)
+            cell.tint = .labelColor
+        } else {
+            // Files and folders get an exa-style line: permissions, size, date.
+            let detail = FileDetail(path: item.bundlePath)
+            cell.titleLabel.stringValue = item.kind == .folder ? item.name + "/" : item.name
+            cell.subtitleLabel.stringValue = detail.summary
+            cell.subtitleLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)   // columns line up
+            switch detail.category {
+            case .folder: cell.tint = .systemBlue
+            case .symlink: cell.tint = .systemTeal
+            case .executable: cell.tint = .systemGreen
+            case .plain: cell.tint = .labelColor
+            }
+        }
         cell.iconView.image = icons.cachedIcon(forPath: item.bundlePath)
         if cell.iconView.image == nil { icons.load(path: item.bundlePath) }
         return cell
@@ -335,6 +499,20 @@ private final class ResultCellView: NSTableCellView {
     let iconView = NSImageView()
     let titleLabel = NSTextField(labelWithString: "")
     let subtitleLabel = NSTextField(labelWithString: "")
+
+    /// The name's colour (by file type). On the highlighted row the name is
+    /// always white, or a blue folder name would vanish into the blue selection.
+    var tint: NSColor = .labelColor {
+        didSet { applyTint() }
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyTint() }
+    }
+
+    private func applyTint() {
+        titleLabel.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : tint
+    }
 
     init() {
         super.init(frame: .zero)

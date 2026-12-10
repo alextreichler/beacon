@@ -1,15 +1,19 @@
 import CoreServices
 import Foundation
 
-/// One installed application. A plain value type so the whole index can be
-/// handed between threads and swapped in one assignment.
+/// One row the launcher can show: an installed application, or a file or
+/// folder while browsing. A plain value type so the whole index can be handed
+/// between threads and swapped in one assignment.
 struct AppItem: Sendable, Equatable {
+    enum Kind: Sendable { case app, folder, file }
+
     let name: String
     let loweredName: String
     let bundlePath: String
     let lastModified: Date
+    let kind: Kind
 
-    init(name: String, bundlePath: String, lastModified: Date) {
+    init(name: String, bundlePath: String, lastModified: Date, kind: Kind = .app) {
         // Names come from Foundation and may be bridged NSStrings. Forcing native
         // UTF-8 storage here lets the matcher borrow the bytes without copying.
         var name = name
@@ -20,6 +24,7 @@ struct AppItem: Sendable, Equatable {
         self.loweredName = lowered
         self.bundlePath = bundlePath
         self.lastModified = lastModified
+        self.kind = kind
     }
 }
 

@@ -9,7 +9,7 @@ ARCH    := $(shell uname -m)
 #   make install SIGN="Apple Development: ..."
 SIGN    ?= -
 
-.PHONY: build run install icon clean
+.PHONY: build run install icon test clean
 
 build: $(BIN)
 
@@ -28,6 +28,15 @@ icon:
 	rm -rf build/AppIcon.iconset
 	swift tools/make-icon.swift build/AppIcon.iconset $(SRC)
 	iconutil -c icns build/AppIcon.iconset -o Beacon/AppIcon.icns
+
+# Builds a copy with the self-test compiled in and drives the launcher with
+# synthetic key presses (sent inside the process; no permissions needed).
+# The panel flashes on screen for about a second.
+test:
+	mkdir -p build/test
+	swiftc -D SELFTEST -parse-as-library -swift-version 6 \
+		-target $(ARCH)-apple-macos14.0 $(SOURCES) tools/SelfTest.swift -o build/test/Beacon
+	build/test/Beacon --selftest -doubleTapKey off
 
 run: build
 	open $(APP)
