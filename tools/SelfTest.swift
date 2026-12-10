@@ -34,6 +34,11 @@ enum SelfTest {
     }
 
     private static func runChecks(_ launcher: LauncherPanelController) {
+        Recents.clear()
+        defer { Recents.clear() }
+        clear()
+        check(rows().isEmpty, "with no history, an empty field shows nothing")
+
         // --- app search and selection
         type("term")
         check(rows().first == "Terminal", "typing 'term' finds Terminal: \(rows())")
@@ -75,12 +80,18 @@ enum SelfTest {
         fm.createFile(atPath: root + "/Alpha/inner.txt", contents: nil)
         fm.createFile(atPath: root + "/beta.txt", contents: nil)
         fm.createFile(atPath: root + "/.hidden", contents: nil)
+        fm.createFile(atPath: root + "/aaa-old.txt", contents: nil)
+        // Alpha was just written to; make the others clearly older.
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: root + "/beta.txt")
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -86400 * 400)], ofItemAtPath: root + "/aaa-old.txt")
         defer { try? fm.removeItem(atPath: root) }
 
         type(root + "/")
-        check(rows() == ["Alpha/", "beta.txt"], "folder lists, folders first, no dot-files: \(rows())")
-        check(subtitles().first?.hasPrefix("drwx") == true, "folder row shows permissions: \(subtitles().first ?? "")")
-        check(subtitles().last?.hasPrefix(".rw-r--r--      0  ") == true, "file row shows permissions and size: \(subtitles().last ?? "")")
+        check(rows() == ["Alpha/", "beta.txt", "aaa-old.txt"], "folder lists newest first, no dot-files: \(rows())")
+        check(subtitles()[1].hasSuffix(" · 0") && !subtitles()[1].contains("rw"),
+              "file row shows date and size, no permissions: \(subtitles()[1])")
+        check(subtitles()[2].range(of: #"^\d+ \w+ \d{4} · 0$"#, options: .regularExpression) != nil,
+              "an old file shows its year: \(subtitles()[2])")
         key(.tab)
         check(text == root + "/Alpha/", "Tab enters the selected folder")
         check(rows() == ["inner.txt"], "and lists it: \(rows())")
@@ -100,6 +111,37 @@ enum SelfTest {
         type(root + "/.")
         check(rows().first == ".hidden", "a leading dot shows dot-files: \(rows())")
         clear()
+
+        // --- Quick Look (shown without taking keyboard focus)
+        type(root + "/")
+        key(.space)
+        check(previewVisible, "Space after a slash opens Quick Look")
+        check(panel.isKeyWindow && text == root + "/", "the launcher keeps focus and the space is not typed")
+        key(.escape)
+        check(!previewVisible && launcher.isVisible, "Escape closes the preview but not the launcher")
+        command("y")
+        check(previewVisible, "Command-Y opens Quick Look")
+        key(.down)
+        check(previewVisible && table.selectedRow == 1, "arrow keys still move the selection under the preview")
+        command("y")
+        check(!previewVisible, "Command-Y closes it again")
+        type("be")
+        key(.space)
+        check(text == root + "/be " && !previewVisible, "Space while typing a name is just a space")
+        clear()
+
+        // --- recent items
+        Recents.record(root + "/beta.txt")
+        Recents.record("/System/Applications/Calculator.app")
+        type("x"); clear()
+        check(rows() == ["Calculator", "beta.txt"], "an empty field lists recent items, newest first: \(rows())")
+        check(subtitles().last?.hasSuffix("/beta.txt") == true, "a recent file shows where it is")
+        try? fm.removeItem(atPath: root + "/beta.txt")
+        type("x"); clear()
+        check(rows() == ["Calculator"], "a deleted file drops out of recents: \(rows())")
+        Recents.clear()
+        type("x"); clear()
+
         type("~")
         check(!rows().isEmpty, "'~' lists the home folder (\(rows().count) rows shown)")
         clear()
@@ -127,7 +169,7 @@ enum SelfTest {
     // MARK: Helpers
 
     private enum Key {
-        case up, down, left, right, tab, `return`, delete, escape
+        case up, down, left, right, tab, `return`, delete, escape, space
 
         var code: UInt16 {
             switch self {
@@ -139,6 +181,7 @@ enum SelfTest {
             case .return: 36
             case .delete: 51
             case .escape: 53
+            case .space: 49
             }
         }
 
@@ -152,6 +195,7 @@ enum SelfTest {
             case .return: "\r"
             case .delete: "\u{7F}"
             case .escape: "\u{1B}"
+            case .space: " "
             }
         }
 
@@ -197,6 +241,16 @@ enum SelfTest {
         // With Control held, `characters` is the control code (Ctrl-A = 0x01).
         let code = UnicodeScalar(letter.asciiValue! - 96)
         send(String(Character(code)), plain: String(letter), code: 0, flags: .control)
+    }
+
+    private static func command(_ letter: Character) {
+        send(String(letter), plain: String(letter), code: 0, flags: .command)
+    }
+
+    /// The preview animates open and shut, so give it a moment to settle.
+    private static var previewVisible: Bool {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        return NSApp.windows.contains { $0.className.contains("QLPreviewPanel") && $0.isVisible }
     }
 
     private static func clear() {

@@ -4,8 +4,10 @@ A minimal, fast launcher and file browser for macOS, written in pure Swift and A
 
 - Press **Option + Space** (or double-tap **Command**) to open the search panel.
 - Type to find apps: matches prefixes, word initials (`vsc` finds Visual Studio Code) and substrings.
-- Type a path to browse files, with `ls -l` style details on every row.
+- Type a path to browse files, newest first, with names coloured by type.
 - **Up/Down** to move, **Return** to open, **Escape** to dismiss.
+- Open the panel with nothing typed to see what you opened last.
+- Preview files with Quick Look, copy their path, or open them in Terminal or another app.
 - Newly installed or removed apps show up immediately; no restart or re-index needed.
 
 Requires macOS 14 or later.
@@ -19,7 +21,8 @@ The launcher behaves like a shell that starts in your home folder:
 - A bare word (`doc`) shows matching apps first, then matching files and folders in `~`.
 - Anything with a slash is a path: `Documents/inv` is relative to `~`, while `/usr/lo` and `~/Documents/` are absolute.
 - Keep typing to filter the current folder. Start the name with `.` to include hidden files.
-- Each file or folder shows its permissions, size and modified date, with names coloured by type (folders blue, symlinks teal, executables green).
+- A folder lists its most recently modified entries first.
+- Each file or folder shows its modified date and size, with names coloured by type: folders blue, symlinks teal, executables green, images purple, audio and video pink, archives orange.
 
 | Key | Action |
 | --- | --- |
@@ -28,7 +31,15 @@ The launcher behaves like a shell that starts in your home folder:
 | **Command + Return** | Reveal the selected item in Finder |
 | **Tab** or **Right** | Step into the selected folder, or complete a file name |
 | **Left** or **Backspace** after a slash | Go up one folder |
-| **Escape** | Dismiss |
+| **Space** or **Command + Y** | Quick Look the selected item; arrow keys keep moving the selection underneath |
+| **Shift + Command + C** | Copy the selected item's path |
+| **Command + T** | Open Terminal in the selected folder (or the item's folder) |
+| **Command + O** or right-click | Show all actions, including **Open With** |
+| **Escape** | Close the preview, or dismiss the launcher |
+
+Space only triggers Quick Look when the field is empty or ends in a slash, so it can still be typed in a name.
+
+With nothing typed, the panel lists the last eight apps and files you opened through Beacon.
 
 The first time you browse into Desktop, Documents or Downloads, macOS asks whether Beacon may access that folder.
 
@@ -53,6 +64,7 @@ Choose **Settings…** from the menu bar icon to change the shortcuts:
 
 - **Open launcher:** click the button and press the combination you want. It must include Command, Option or Control.
 - **Double-tap:** Off, Command, Option, Control or Shift.
+- **Open Beacon at login:** adds or removes Beacon as a login item.
 
 To use **Command + Space**, first free it from Spotlight under System Settings > Keyboard > Keyboard Shortcuts… > Spotlight, then record it in Beacon's settings.
 
@@ -67,7 +79,7 @@ make install
 open /Applications/Beacon.app
 ```
 
-Beacon runs in the menu bar and has no Dock icon. To start it at login, add it under System Settings > General > Login Items.
+Beacon runs in the menu bar and has no Dock icon. To start it at login, tick **Open Beacon at login** in its settings.
 
 ### Double-tap permission
 

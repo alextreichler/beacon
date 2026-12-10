@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ServiceManagement
 
 // MARK: - Model
 
@@ -125,6 +126,40 @@ enum Preferences {
     }
 }
 
+/// The apps and files most recently opened through Beacon, newest first.
+/// Shown when the launcher opens with nothing typed.
+@MainActor
+enum Recents {
+    private static let key = "recentPaths"
+    private static let limit = 8
+
+    static func record(_ path: String) {
+        var paths = UserDefaults.standard.stringArray(forKey: key) ?? []
+        paths.removeAll { $0 == path }
+        paths.insert(path, at: 0)
+        UserDefaults.standard.set(Array(paths.prefix(limit)), forKey: key)
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    /// Entries that have since been deleted or moved are left out.
+    static func items() -> [AppItem] {
+        (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap { path in
+            guard FileManager.default.fileExists(atPath: path) else { return nil }
+            let fileName = (path as NSString).lastPathComponent
+            let isApp = fileName.lowercased().hasSuffix(".app")
+            return AppItem(
+                name: isApp ? (fileName as NSString).deletingPathExtension : fileName,
+                bundlePath: path,
+                lastModified: .distantPast,
+                kind: isApp ? .app : .file
+            )
+        }
+    }
+}
+
 // MARK: - Window
 
 /// The settings window: a shortcut recorder and a double-tap picker. It only
@@ -150,6 +185,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     )
     private let recorder = NSButton(title: "", target: nil, action: nil)
     private let doubleTapPopup = NSPopUpButton()
+    private let loginCheckbox = NSButton(checkboxWithTitle: "Open Beacon at login", target: nil, action: nil)
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private var keyMonitor: Any?
 
@@ -165,6 +201,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func show(doubleTapActive: Bool) {
         recorder.title = Preferences.hotkey.displayString
         doubleTapPopup.selectItem(at: DoubleTapKey.allCases.firstIndex(of: Preferences.doubleTap) ?? 0)
+        loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
         setStatus(doubleTapActive || Preferences.doubleTap == .off ? "" : Self.accessibilityHelp)
 
         // An agent app is never frontmost on its own; without activating, the
@@ -240,6 +277,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         setStatus(active || choice == .off ? "" : Self.accessibilityHelp)
     }
 
+    // MARK: Login item
+
+    /// macOS keeps the list of login items; `SMAppService` asks it to add or
+    /// remove this app. The checkbox always ends up showing what macOS says,
+    /// not what was clicked, in case the request was refused.
+    @objc private func loginChanged() {
+        do {
+            if loginCheckbox.state == .on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            setStatus("")
+        } catch {
+            setStatus("Could not change the login item: \(error.localizedDescription)")
+        }
+        loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
     // MARK: Views
 
     private func setStatus(_ text: String) {
@@ -265,6 +321,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         doubleTapPopup.target = self
         doubleTapPopup.action = #selector(doubleTapChanged)
 
+        loginCheckbox.target = self
+        loginCheckbox.action = #selector(loginChanged)
+
         statusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.preferredMaxLayoutWidth = 260
@@ -273,6 +332,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let grid = NSGridView(views: [
             [NSTextField(labelWithString: "Open launcher:"), recorder],
             [NSTextField(labelWithString: "Double-tap:"), doubleTapPopup],
+            [NSGridCell.emptyContentView, loginCheckbox],
             [NSGridCell.emptyContentView, statusLabel],
         ])
         grid.column(at: 0).xPlacement = .trailing

@@ -63,8 +63,9 @@ final class FileBrowser {
         listing.removeAll()
     }
 
-    /// Entries of the query's folder: everything (folders first) when there is
-    /// no filter, otherwise the best matches for it. Dot-files only appear once
+    /// Entries of the query's folder: everything, most recently modified first,
+    /// when there is no filter; otherwise the best matches for it (equally good
+    /// matches keep the newest-first order). Dot-files only appear once
     /// the filter itself starts with a dot, as in a shell.
     func entries(for query: BrowseQuery, limit: Int) -> [AppItem] {
         let showHidden = query.filter.hasPrefix(".")
@@ -78,7 +79,7 @@ final class FileBrowser {
     }
 
     private static func list(_ directory: String, includingHidden: Bool) -> ContiguousArray<AppItem> {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .contentModificationDateKey]
         let base = directory.hasSuffix("/") ? String(directory.dropLast()) : directory
         // An unreadable or missing folder simply lists as empty. Browsing into
         // Desktop, Documents or Downloads makes macOS ask for permission once.
@@ -100,65 +101,70 @@ final class FileBrowser {
             entries.append(AppItem(
                 name: name,
                 bundlePath: base + "/" + name,
-                lastModified: .distantPast,
+                lastModified: values?.contentModificationDate ?? .distantPast,
                 kind: isFolder ? .folder : .file
             ))
         }
         entries.sort {
-            if ($0.kind == .folder) != ($1.kind == .folder) { return $0.kind == .folder }
-            return $0.loweredName < $1.loweredName
+            $0.lastModified != $1.lastModified
+                ? $0.lastModified > $1.lastModified
+                : $0.loweredName < $1.loweredName
         }
         return entries
     }
 }
 
-/// The `ls -l` style facts about one entry, shown under its name the way exa
-/// lays them out: permissions, size, modified date, and a symlink's target.
-/// Read with a single `lstat`, and only for rows that are on screen.
+/// What the launcher shows about one file or folder besides its name: when it
+/// was last modified, its size, a symlink's target, and a category that picks
+/// the name's colour. Read with a single `lstat`, and only for rows on screen.
 struct FileDetail {
-    enum Category { case folder, symlink, executable, plain }
+    enum Category { case folder, symlink, executable, image, media, archive, plain }
 
-    /// For example ".rw-r--r--  1.2k  9 Dec 14:02".
+    /// For example "9 Dec 14:02 · 1.2k" or "4 Feb 21:13 → ../private/var/select/X11".
     let summary: String
     let category: Category
 
     init(path: String) {
         var info = stat()
         guard lstat(path, &info) == 0 else {
-            summary = "unavailable"
+            summary = ""
             category = .plain
             return
         }
-        let type = info.st_mode & S_IFMT
-        let typeCharacter: Character
-        switch type {
+        var text = Self.dateString(Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)))
+        switch info.st_mode & S_IFMT {
         case S_IFDIR:
-            typeCharacter = "d"
             category = .folder
         case S_IFLNK:
-            typeCharacter = "l"
             category = .symlink
+            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
+                text += " → " + target
+            }
         default:
-            typeCharacter = "."
-            category = info.st_mode & 0o111 != 0 ? .executable : .plain
-        }
-
-        var text = String(typeCharacter)
-        for shift in [6, 3, 0] {
-            let bits = (info.st_mode >> mode_t(shift)) & 0o7
-            text += bits & 0o4 != 0 ? "r" : "-"
-            text += bits & 0o2 != 0 ? "w" : "-"
-            text += bits & 0o1 != 0 ? "x" : "-"
-        }
-        // Folder sizes are meaningless without walking them, so, like exa, show a dash.
-        let size = type == S_IFREG ? Self.humanSize(Int64(info.st_size)) : "-"
-        text += "  " + String(repeating: " ", count: max(0, 5 - size.count)) + size
-        text += "  " + Self.dateString(Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)))
-        if type == S_IFLNK, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
-            text += "  -> " + target
+            text += " · " + Self.humanSize(Int64(info.st_size))
+            let fileExtension = (path as NSString).pathExtension.lowercased()
+            if Self.imageExtensions.contains(fileExtension) {
+                category = .image
+            } else if Self.mediaExtensions.contains(fileExtension) {
+                category = .media
+            } else if Self.archiveExtensions.contains(fileExtension) {
+                category = .archive
+            } else {
+                category = info.st_mode & 0o111 != 0 ? .executable : .plain
+            }
         }
         summary = text
     }
+
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "tif", "bmp", "svg", "ico", "icns", "psd", "raw",
+    ]
+    private static let mediaExtensions: Set<String> = [
+        "mp4", "mov", "mkv", "avi", "webm", "m4v", "mp3", "m4a", "wav", "flac", "aac", "ogg", "aiff",
+    ]
+    private static let archiveExtensions: Set<String> = [
+        "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "dmg", "pkg", "iso", "jar",
+    ]
 
     /// 0, 512, 1.2k, 34k, 5.1M, 2.0G: one decimal below ten, none above.
     private static func humanSize(_ bytes: Int64) -> String {
@@ -179,7 +185,7 @@ struct FileDetail {
         let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: Date())
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = sameYear ? "d MMM HH:mm" : "d MMM  yyyy"
+        formatter.dateFormat = sameYear ? "d MMM HH:mm" : "d MMM yyyy"
         return formatter.string(from: date)
     }
 }
