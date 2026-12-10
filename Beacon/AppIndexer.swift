@@ -57,6 +57,12 @@ final class AppIndexer {
         // symlink, which the scanner (rightly) skips along with other hidden files.
         "/System/Cryptexes/App/System/Applications",
         NSHomeDirectory() + "/Applications",
+        // Apps macOS keeps out of the Applications folders: Finder itself, and
+        // the utilities Spotlight also finds (Keychain Access, Archive Utility,
+        // Wireless Diagnostics, ...). The rest of CoreServices is system
+        // plumbing, so only these two entries are taken from it.
+        "/System/Library/CoreServices/Finder.app",
+        "/System/Library/CoreServices/Applications",
     ]
 
     /// Sorted by lowercased name.
@@ -320,6 +326,18 @@ private final class IndexWorker: @unchecked Sendable {
                     }
                 }
             }
+        }
+        // A root may also name a single app rather than a folder of them.
+        if root.lowercased().hasSuffix(".app") {
+            guard fileManager.fileExists(atPath: root) else { return found }
+            let url = URL(fileURLWithPath: root, isDirectory: true)
+            let names = appNames(bundlePath: root, fileName: url.deletingPathExtension().lastPathComponent)
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            found.append(AppItem(
+                name: names.title, bundlePath: root, lastModified: modified ?? .distantPast,
+                alternates: names.alternates
+            ))
+            return found
         }
         walk(URL(fileURLWithPath: root, isDirectory: true), path: root, depth: 0)
         return found

@@ -48,6 +48,12 @@ enum SelfTest {
         check(rows().first == "Terminal", "typing 'term' finds Terminal: \(rows())")
         check(highlighted(row: 0) == "Term", "the matched letters are highlighted: '\(highlighted(row: 0))'")
         clear()
+        type("finder")
+        check(rows().first == "Finder", "apps outside the Applications folders are found: \(rows().prefix(2))")
+        clear()
+        type("keychain")
+        check(rows().first == "Keychain Access", "including the CoreServices utilities: \(rows().prefix(2))")
+        clear()
         type("vsc")
         if rows().first == "Visual Studio Code" {
             check(highlighted(row: 0) == "VSC", "initials are highlighted for an acronym match: '\(highlighted(row: 0))'")
