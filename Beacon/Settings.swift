@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
+import UniformTypeIdentifiers
 
 // MARK: - Model
 
@@ -120,9 +121,99 @@ enum Preferences {
         }
     }
 
+    /// Terminal apps offered in Settings when installed. Any other app can be
+    /// picked with "Choose…".
+    static let knownTerminals = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
+        "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm", "co.zeit.hyper",
+    ]
+
+    /// The app "Open in Terminal" hands folders to. Falls back to Apple's
+    /// Terminal when nothing was chosen or the chosen app has been removed.
+    static var terminal: URL? {
+        get {
+            if let path = defaults.string(forKey: "terminalPath"), FileManager.default.fileExists(atPath: path) {
+                return URL(fileURLWithPath: path, isDirectory: true)
+            }
+            return NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
+        }
+        set { defaults.set(newValue?.path, forKey: "terminalPath") }
+    }
+
+    static var terminalName: String {
+        terminal?.deletingPathExtension().lastPathComponent ?? "Terminal"
+    }
+
+    /// Stored under "appearance", the key used when the only choices were
+    /// system, light and dark, so that earlier choice carries over.
+    static var theme: Theme {
+        get { defaults.string(forKey: "appearance").flatMap(Theme.init(rawValue:)) ?? .system }
+        set { defaults.set(newValue.rawValue, forKey: "appearance") }
+    }
+
+    /// Whether the launcher shows a line of shortcut hints after a few idle seconds.
+    static var showHints: Bool {
+        get { defaults.object(forKey: "showHints") == nil ? true : defaults.bool(forKey: "showHints") }
+        set { defaults.set(newValue, forKey: "showHints") }
+    }
+
+    /// Folders (full paths) left out of the file-name index.
+    static var excludedFolders: [String] {
+        get { defaults.stringArray(forKey: "excludedFolders") ?? [] }
+        set { defaults.set(newValue, forKey: "excludedFolders") }
+    }
+
     static var doubleTap: DoubleTapKey {
         get { defaults.string(forKey: "doubleTapKey").flatMap(DoubleTapKey.init(rawValue:)) ?? .command }
         set { defaults.set(newValue.rawValue, forKey: "doubleTapKey") }
+    }
+}
+
+/// The launcher's keys, for the reference list in Settings and the hover
+/// sheet in the launcher. The hotkey that opens Beacon is not listed here
+/// because it is configurable.
+enum KeyBindings {
+    static let all: [(keys: String, action: String)] = [
+        ("↑  ↓", "Move the selection"),
+        ("↩", "Open, or step into a folder"),
+        ("⌘↩", "Reveal in Finder"),
+        ("⇥  or  →", "Step into a folder, or complete a name"),
+        ("←  or  ⌫", "Go up a folder (after a slash)"),
+        ("Space  or  ⌘Y", "Quick Look"),
+        ("⇧⌘C", "Copy the path"),
+        ("⌥⌘C", "Copy the file itself"),
+        ("⌘⌫", "Move to the Trash (while browsing a folder)"),
+        ("⌘1 – ⌘8", "Open that row"),
+        ("⌘T", "Open in your terminal"),
+        ("⌘O", "Actions and Open With"),
+        ("⌃W  ⌃U  ⌃K", "Delete word / to start / to end"),
+        ("⌃A", "Select all"),
+        ("⌃N  ⌃P", "Next / previous result"),
+        ("⎋", "Close the preview or the launcher"),
+        ("quit …  forcequit …", "List running apps; ↩ quits one"),
+        ("close …", "List open windows; ↩ closes one"),
+        ("eject  lock  sleep", "Eject a disk, lock the screen, sleep"),
+        ("emptytrash  dark", "Empty the Trash, switch dark mode"),
+        ("1920*1080  0xff<<4", "Sums; ↩ copies the answer"),
+    ]
+
+    /// A two-column grid of the bindings, keys right-aligned.
+    @MainActor
+    static func grid(fontSize: CGFloat, keyColor: NSColor, actionColor: NSColor) -> NSGridView {
+        let rows = all.map { binding -> [NSView] in
+            let keys = NSTextField(labelWithString: binding.keys)
+            keys.font = .systemFont(ofSize: fontSize, weight: .medium)
+            keys.textColor = keyColor
+            let action = NSTextField(labelWithString: binding.action)
+            action.font = .systemFont(ofSize: fontSize)
+            action.textColor = actionColor
+            return [keys, action]
+        }
+        let grid = NSGridView(views: rows)
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowSpacing = 4
+        grid.columnSpacing = 12
+        return grid
     }
 }
 
@@ -138,6 +229,7 @@ enum Recents {
         paths.removeAll { $0 == path }
         paths.insert(path, at: 0)
         UserDefaults.standard.set(Array(paths.prefix(limit)), forKey: key)
+        Frecency.record(path)
     }
 
     static func clear() {
@@ -147,7 +239,7 @@ enum Recents {
     /// Entries that have since been deleted or moved are left out.
     static func items() -> [AppItem] {
         (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap { path in
-            guard FileManager.default.fileExists(atPath: path) else { return nil }
+            guard exists(path) else { return nil }
             let fileName = (path as NSString).lastPathComponent
             let isApp = fileName.lowercased().hasSuffix(".app")
             return AppItem(
@@ -160,11 +252,69 @@ enum Recents {
     }
 }
 
+extension Recents {
+    /// Asking whether a file exists on a network volume that has dropped off
+    /// can hang for many seconds. For anything under /Volumes, the list of
+    /// mounted volumes (which macOS already has in memory) is consulted
+    /// instead, and the file itself is not touched.
+    fileprivate static func exists(_ path: String) -> Bool {
+        guard path.hasPrefix("/Volumes/") else { return FileManager.default.fileExists(atPath: path) }
+        let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
+        return mounted.contains { path == $0.path || path.hasPrefix($0.path + "/") }
+    }
+}
+
+/// How often and how recently each app has been opened through Beacon, used
+/// to break ties in app search: among names that match equally well, the one
+/// you actually open comes first.
+@MainActor
+enum Frecency {
+    private static let key = "usage"
+    /// An opening counts for half as much after this long.
+    private static let halfLife: TimeInterval = 30 * 24 * 3600
+    private static let limit = 200
+
+    /// Stored per path as [uses, when]. `uses` is already faded to its value at `when`.
+    private static func faded(_ entry: [Double], now: TimeInterval) -> Double {
+        guard entry.count == 2 else { return 0 }
+        return entry[0] * pow(0.5, max(0, now - entry[1]) / halfLife)
+    }
+
+    static func record(_ path: String) {
+        let now = Date().timeIntervalSince1970
+        var usage = UserDefaults.standard.dictionary(forKey: key) as? [String: [Double]] ?? [:]
+        usage[path] = [faded(usage[path] ?? [], now: now) + 1, now]
+        if usage.count > limit {
+            // Drop whatever has faded the most.
+            let keep = usage.sorted { faded($0.value, now: now) > faded($1.value, now: now) }.prefix(limit)
+            usage = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
+        UserDefaults.standard.set(usage, forKey: key)
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    /// Points to add to each path's match score. One opening is worth 200,
+    /// each doubling another 200, up to 900: enough to reorder matches of
+    /// the same kind, never enough to lift a weaker kind of match over a
+    /// stronger one (see `FuzzyMatcher`).
+    static func boosts() -> [String: Int] {
+        let now = Date().timeIntervalSince1970
+        let usage = UserDefaults.standard.dictionary(forKey: key) as? [String: [Double]] ?? [:]
+        return usage.compactMapValues { entry in
+            let points = Int(200 * log2(1 + faded(entry, now: now)))
+            return points > 0 ? min(points, 900) : nil
+        }
+    }
+}
+
 // MARK: - Window
 
-/// The settings window: a shortcut recorder and a double-tap picker. It only
-/// collects choices; the app delegate applies them and reports back whether
-/// they worked.
+/// The settings window: a sidebar of sections on the left, the selected
+/// section's controls on the right. It only collects choices; the app delegate
+/// applies them and reports back whether they worked.
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     /// Called with `true` when recording starts and `false` when it ends
@@ -176,33 +326,90 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     /// Apply a double-tap choice. Return false if it cannot run yet
     /// (Accessibility permission missing).
     var onDoubleTapChange: ((DoubleTapKey) -> Bool)?
+    /// The theme choice was saved; restyle the launcher.
+    var onThemeChange: (() -> Void)?
+    /// The shortcut-hints choice was saved.
+    var onHintsChange: (() -> Void)?
+    /// The list of folders left out of file search was saved.
+    var onExcludedChange: (() -> Void)?
+
+    private enum Pane: Int, CaseIterable {
+        case general, shortcuts, files, appearance
+
+        var title: String {
+            switch self {
+            case .general: "General"
+            case .shortcuts: "Shortcuts"
+            case .files: "Files"
+            case .appearance: "Appearance"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .general: "gearshape"
+            case .shortcuts: "keyboard"
+            case .files: "folder"
+            case .appearance: "paintpalette"
+            }
+        }
+    }
 
     private let window = SettingsWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 420, height: 160),
+        contentRect: NSRect(x: 0, y: 0, width: 680, height: 560),
         styleMask: [.titled, .closable],
         backing: .buffered,
         defer: true
     )
+    private let sidebar = NSTableView()
+    private let themeList = NSTableView()
+    private var panes: [NSView] = []
+    /// A flat fill over the sidebar for themes with their own colours.
+    private let sidebarTint = NSView()
+    /// Labels that take the theme's text colour.
+    private var textLabels: [NSTextField] = []
+    private var colors = ThemeColors.system
+
     private let recorder = NSButton(title: "", target: nil, action: nil)
     private let doubleTapPopup = NSPopUpButton()
+    private let shortcutStatus = NSTextField(wrappingLabelWithString: "")
+    private let terminalPopup = NSPopUpButton()
     private let loginCheckbox = NSButton(checkboxWithTitle: "Open Beacon at login", target: nil, action: nil)
-    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let generalStatus = NSTextField(wrappingLabelWithString: "")
+    private let hintsCheckbox = NSButton(
+        checkboxWithTitle: "Show shortcut hints in the launcher", target: nil, action: nil
+    )
+    /// Small explanatory lines under the controls; they take the theme's secondary colour.
+    private var noteLabels: [NSTextField] = []
+    /// Rebuilt on every theme change so its two columns take the theme's colours.
+    private let bindingsBox = NSStackView()
+    /// One row per excluded folder; rebuilt whenever the list changes.
+    private let excludedList = NSStackView()
     private var keyMonitor: Any?
 
     private static let accessibilityHelp =
-        "Double-tap needs Accessibility access. Allow Beacon under System Settings > Privacy & Security > Accessibility, then quit and reopen Beacon."
+        "Double-tap needs Accessibility access. Allow Beacon under System Settings > Privacy & Security > Accessibility; it switches on by itself a moment later."
 
     override init() {
         super.init()
         buildViews()
     }
 
-    /// `doubleTapActive` says whether the saved double-tap choice is actually running.
-    func show(doubleTapActive: Bool) {
+    /// `doubleTapActive` says whether the saved double-tap choice is actually
+    /// running. `pane` optionally names the section to open on.
+    func show(doubleTapActive: Bool, pane: String? = nil) {
         recorder.title = Preferences.hotkey.displayString
         doubleTapPopup.selectItem(at: DoubleTapKey.allCases.firstIndex(of: Preferences.doubleTap) ?? 0)
+        setStatus(shortcutStatus, doubleTapActive || Preferences.doubleTap == .off ? "" : Self.accessibilityHelp)
         loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        setStatus(doubleTapActive || Preferences.doubleTap == .off ? "" : Self.accessibilityHelp)
+        hintsCheckbox.state = Preferences.showHints ? .on : .off
+        setStatus(generalStatus, "")
+        rebuildTerminalMenu()
+        rebuildExcludedList()
+        applyTheme()
+        if let wanted = Pane.allCases.first(where: { $0.title.lowercased() == pane?.lowercased() }) {
+            sidebar.selectRowIndexes(IndexSet(integer: wanted.rawValue), byExtendingSelection: false)
+        }
 
         // An agent app is never frontmost on its own; without activating, the
         // window would open behind whatever the user is working in.
@@ -210,6 +417,150 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if !window.isVisible { window.center() }
         window.makeKeyAndOrderFront(nil)
     }
+
+    /// Dresses the settings window in the chosen theme, so picking one shows
+    /// what it looks like straight away. Buttons and pop-ups stay standard
+    /// macOS controls in the theme's light or dark variant.
+    private func applyTheme() {
+        let theme = Preferences.theme
+        colors = theme.colors
+        window.appearance = theme.appearance
+        window.backgroundColor = colors.background ?? .windowBackgroundColor
+        sidebarTint.layer?.backgroundColor = colors.separator.cgColor
+        sidebarTint.isHidden = colors.background == nil
+
+        textLabels.forEach { $0.textColor = colors.text }
+        shortcutStatus.textColor = colors.secondaryText
+        generalStatus.textColor = colors.secondaryText
+        noteLabels.forEach { $0.textColor = colors.secondaryText }
+        for checkbox in [loginCheckbox, hintsCheckbox] {
+            checkbox.attributedTitle = NSAttributedString(
+                string: checkbox.title,
+                attributes: [.foregroundColor: colors.text, .font: checkbox.font ?? .systemFont(ofSize: NSFont.systemFontSize)]
+            )
+        }
+        bindingsBox.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        bindingsBox.addArrangedSubview(
+            KeyBindings.grid(fontSize: 11, keyColor: colors.text, actionColor: colors.secondaryText)
+        )
+        fitWindowToPane()   // the shortcut list was just rebuilt
+        // Rows carry their colours, so rebuild them, then put the highlights
+        // back: the current section, and the theme that is in effect.
+        let section = max(sidebar.selectedRow, 0)
+        sidebar.reloadData()
+        themeList.reloadData()
+        sidebar.selectRowIndexes(IndexSet(integer: section), byExtendingSelection: false)
+        themeList.selectRowIndexes(
+            IndexSet(integer: Theme.allCases.firstIndex(of: theme) ?? 0), byExtendingSelection: false
+        )
+    }
+
+    /// A one-line explanation shown under a control.
+    private func note(_ text: String) -> NSTextField {
+        let note = NSTextField(wrappingLabelWithString: text)
+        note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        note.widthAnchor.constraint(equalToConstant: 330).isActive = true
+        noteLabels.append(note)
+        return note
+    }
+
+    /// Accessibility access arrived and double-tap started while the window was open.
+    func doubleTapDidBecomeActive() {
+        if shortcutStatus.stringValue == Self.accessibilityHelp { setStatus(shortcutStatus, "") }
+    }
+
+    // MARK: Excluded folders
+
+    private func rebuildExcludedList() {
+        excludedList.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let folders = Preferences.excludedFolders
+        if folders.isEmpty {
+            let none = NSTextField(labelWithString: "None")
+            none.textColor = colors.secondaryText
+            excludedList.addArrangedSubview(none)
+        }
+        for (index, folder) in folders.enumerated() {
+            let name = NSTextField(labelWithString: (folder as NSString).abbreviatingWithTildeInPath)
+            name.textColor = colors.text
+            name.lineBreakMode = .byTruncatingMiddle
+            name.widthAnchor.constraint(equalToConstant: 250).isActive = true
+            let remove = NSButton(title: "Remove", target: self, action: #selector(removeExcluded(_:)))
+            remove.bezelStyle = .rounded
+            remove.controlSize = .small
+            remove.tag = index
+            let row = NSStackView(views: [name, remove])
+            row.spacing = 8
+            excludedList.addArrangedSubview(row)
+        }
+        fitWindowToPane()
+    }
+
+    @objc private func addExcluded() {
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.allowsMultipleSelection = true
+        picker.directoryURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        picker.prompt = "Exclude"
+        picker.message = "Choose folders to leave out of file search."
+        guard picker.runModal() == .OK else { return }
+        var folders = Preferences.excludedFolders
+        for url in picker.urls where !folders.contains(url.path) { folders.append(url.path) }
+        Preferences.excludedFolders = folders
+        rebuildExcludedList()
+        onExcludedChange?()
+    }
+
+    @objc private func removeExcluded(_ sender: NSButton) {
+        var folders = Preferences.excludedFolders
+        guard folders.indices.contains(sender.tag) else { return }
+        folders.remove(at: sender.tag)
+        Preferences.excludedFolders = folders
+        rebuildExcludedList()
+        onExcludedChange?()
+    }
+
+    @objc private func hintsChanged() {
+        Preferences.showHints = hintsCheckbox.state == .on
+        onHintsChange?()
+    }
+
+    private func label(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        textLabels.append(label)
+        return label
+    }
+
+    private func showPane(_ pane: Pane) {
+        stopRecording(cancelled: true)
+        for (index, view) in panes.enumerated() { view.isHidden = index != pane.rawValue }
+        fitWindowToPane()
+    }
+
+    private func setStatus(_ label: NSTextField, _ text: String) {
+        label.stringValue = text
+        fitWindowToPane()
+    }
+
+    /// Makes the window exactly tall enough for the section on show. Sections
+    /// differ a lot in height, and a status message appearing adds lines, so
+    /// a fixed height either wastes space or cuts the bottom off. The title
+    /// bar stays where it is; the window grows and shrinks at the bottom.
+    private func fitWindowToPane() {
+        guard let content = window.contentView, let pane = panes.first(where: { !$0.isHidden }) else { return }
+        content.layoutSubtreeIfNeeded()
+        var height = max(Self.minimumHeight, pane.fittingSize.height + Self.paneTopMargin + 26)
+        if let screen = window.screen ?? NSScreen.main {
+            height = min(height, screen.visibleFrame.height - 60)
+        }
+        let top = window.frame.maxY
+        window.setContentSize(NSSize(width: Self.windowWidth, height: height))
+        window.setFrameTopLeftPoint(NSPoint(x: window.frame.minX, y: top))
+    }
+
+    private static let windowWidth: CGFloat = 680
+    private static let minimumHeight: CGFloat = 300
+    private static let paneTopMargin: CGFloat = 22
 
     // MARK: Recording
 
@@ -219,7 +570,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private func startRecording() {
         recorder.title = "Press shortcut…"
-        setStatus("Press the keys you want. Escape cancels.")
+        setStatus(shortcutStatus, "Press the keys you want. Escape cancels.")
         onRecordingChange?(true)
         // A local monitor sees key presses headed for this window before any
         // view does; returning nil swallows them so they do not also beep or
@@ -237,14 +588,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             return
         }
         guard hotkey.hasStrongModifier else {
-            setStatus("Include ⌘, ⌥ or ⌃ in the shortcut. Escape cancels.")
+            setStatus(shortcutStatus, "Include ⌘, ⌥ or ⌃ in the shortcut. Escape cancels.")
             return
         }
         stopRecording(cancelled: false)
         if onHotkeyChange?(hotkey) == true {
-            setStatus("")
+            setStatus(shortcutStatus, "")
         } else {
-            setStatus("macOS would not register \(hotkey.displayString). The previous shortcut is still active.")
+            setStatus(shortcutStatus, "macOS would not register \(hotkey.displayString). The previous shortcut is still active.")
         }
         recorder.title = Preferences.hotkey.displayString
     }
@@ -255,7 +606,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.keyMonitor = nil
         if cancelled {
             recorder.title = Preferences.hotkey.displayString
-            setStatus("")
+            setStatus(shortcutStatus, "")
             onRecordingChange?(false)
         }
     }
@@ -274,7 +625,52 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     @objc private func doubleTapChanged() {
         let choice = DoubleTapKey.allCases[doubleTapPopup.indexOfSelectedItem]
         let active = onDoubleTapChange?(choice) ?? false
-        setStatus(active || choice == .off ? "" : Self.accessibilityHelp)
+        setStatus(shortcutStatus, active || choice == .off ? "" : Self.accessibilityHelp)
+    }
+
+    // MARK: Terminal
+
+    /// Lists the installed terminals, the current choice if it is some other
+    /// app, and a "Choose…" item for picking any application.
+    private func rebuildTerminalMenu() {
+        var applications = Preferences.knownTerminals.compactMap {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
+        }
+        let current = Preferences.terminal
+        if let current, !applications.contains(where: { $0.path == current.path }) {
+            applications.append(current)
+        }
+
+        terminalPopup.removeAllItems()
+        for application in applications {
+            terminalPopup.addItem(withTitle: application.deletingPathExtension().lastPathComponent)
+            terminalPopup.lastItem?.representedObject = application
+            let icon = NSWorkspace.shared.icon(forFile: application.path)
+            icon.size = NSSize(width: 16, height: 16)
+            terminalPopup.lastItem?.image = icon
+        }
+        terminalPopup.menu?.addItem(.separator())
+        terminalPopup.addItem(withTitle: "Choose…")
+        if let index = applications.firstIndex(where: { $0.path == current?.path }) {
+            terminalPopup.selectItem(at: index)
+        }
+    }
+
+    @objc private func terminalChanged() {
+        if let application = terminalPopup.selectedItem?.representedObject as? URL {
+            Preferences.terminal = application
+            return
+        }
+        // "Choose…": let the user pick any app, then show it in the list.
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [.application]
+        picker.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        picker.prompt = "Choose"
+        picker.message = "Choose the app that \"Open in Terminal\" should use."
+        if picker.runModal() == .OK, let application = picker.url {
+            Preferences.terminal = application
+        }
+        rebuildTerminalMenu()
     }
 
     // MARK: Login item
@@ -289,67 +685,258 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            setStatus("")
+            setStatus(generalStatus, "")
         } catch {
-            setStatus("Could not change the login item: \(error.localizedDescription)")
+            setStatus(generalStatus, "Could not change the login item: \(error.localizedDescription)")
         }
         loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     // MARK: Views
 
-    private func setStatus(_ text: String) {
-        statusLabel.stringValue = text
-        // The label wraps, so its height (and the window's) depends on the text.
-        if let content = window.contentView {
-            content.layoutSubtreeIfNeeded()
-            window.setContentSize(content.fittingSize)
-        }
-    }
-
     private func buildViews() {
         window.title = "Beacon Settings"
         window.isReleasedWhenClosed = false
         window.delegate = self
 
+        // Sidebar
+        configure(sidebar, rowHeight: 30)
+        sidebar.style = .sourceList
+        let sidebarScroll = scroll(for: sidebar)
+        let sidebarBackground = NSVisualEffectView()
+        sidebarBackground.material = .sidebar
+        sidebarBackground.blendingMode = .behindWindow
+        sidebarTint.wantsLayer = true
+        sidebarTint.autoresizingMask = [.width, .height]
+        sidebarBackground.addSubview(sidebarTint)
+        sidebarBackground.addSubview(sidebarScroll)
+
+        // Panes
         recorder.bezelStyle = .rounded
         recorder.target = self
         recorder.action = #selector(recorderClicked)
         recorder.widthAnchor.constraint(equalToConstant: 180).isActive = true
-
         doubleTapPopup.addItems(withTitles: DoubleTapKey.allCases.map(\.title))
         doubleTapPopup.target = self
         doubleTapPopup.action = #selector(doubleTapChanged)
-
+        terminalPopup.target = self
+        terminalPopup.action = #selector(terminalChanged)
         loginCheckbox.target = self
         loginCheckbox.action = #selector(loginChanged)
+        hintsCheckbox.target = self
+        hintsCheckbox.action = #selector(hintsChanged)
+        for label in [shortcutStatus, generalStatus] {
+            label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            label.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        }
 
-        statusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.preferredMaxLayoutWidth = 260
-        statusLabel.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        configure(themeList, rowHeight: 34)
+        themeList.style = .plain   // the row view draws its own rounded highlight
+        let themeScroll = scroll(for: themeList)
+        themeScroll.borderType = .bezelBorder
+        themeScroll.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        themeScroll.heightAnchor.constraint(equalToConstant: CGFloat(Theme.allCases.count) * 34 + 12).isActive = true
 
-        let grid = NSGridView(views: [
-            [NSTextField(labelWithString: "Open launcher:"), recorder],
-            [NSTextField(labelWithString: "Double-tap:"), doubleTapPopup],
-            [NSGridCell.emptyContentView, loginCheckbox],
-            [NSGridCell.emptyContentView, statusLabel],
+        excludedList.orientation = .vertical
+        excludedList.alignment = .leading
+        excludedList.spacing = 6
+        let addExcludedButton = NSButton(title: "Add Folder…", target: self, action: #selector(addExcluded))
+        addExcludedButton.bezelStyle = .rounded
+
+        let bindingsHeading = label("In the launcher")
+        bindingsHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        panes = [
+            pane("General", grid([
+                [label("Terminal:"), terminalPopup],
+                [NSGridCell.emptyContentView, note("Where ⌘T in the launcher opens the selected folder.")],
+                [NSGridCell.emptyContentView, loginCheckbox],
+                [NSGridCell.emptyContentView, note("Starts Beacon in the menu bar when you log in.")],
+                [NSGridCell.emptyContentView, generalStatus],
+            ])),
+            pane("Shortcuts", grid([
+                [label("Open launcher:"), recorder],
+                [NSGridCell.emptyContentView, note("Shows or hides Beacon from any app. Click, then press a new shortcut.")],
+                [label("Double-tap:"), doubleTapPopup],
+                [NSGridCell.emptyContentView, note("Tapping this key twice quickly also opens Beacon.")],
+                [NSGridCell.emptyContentView, shortcutStatus],
+                [NSGridCell.emptyContentView, hintsCheckbox],
+                [NSGridCell.emptyContentView, note("After 3 idle seconds, lists the keys for the selected item. The keyboard icon in the launcher always shows them all.")],
+                [bindingsHeading, bindingsBox],
+            ])),
+            pane("Files", grid([
+                [label("Not searched:"), excludedList],
+                [NSGridCell.emptyContentView, addExcludedButton],
+                [NSGridCell.emptyContentView, note("File search covers your home folder. Folders listed here, and everything inside them, are left out. Hidden files, ~/Library and build folders such as node_modules are always left out.")],
+                [NSGridCell.emptyContentView, note("The first time Beacon reads Desktop, Documents or Downloads, macOS asks whether to allow it. Exclude a folder to avoid being asked for it.")],
+            ])),
+            pane("Appearance", themeScroll),
+        ]
+
+        let content = NSView()
+        sidebarBackground.translatesAutoresizingMaskIntoConstraints = false
+        sidebarScroll.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(sidebarBackground)
+        NSLayoutConstraint.activate([
+            sidebarBackground.topAnchor.constraint(equalTo: content.topAnchor),
+            sidebarBackground.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            sidebarBackground.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            sidebarBackground.widthAnchor.constraint(equalToConstant: 170),
+            sidebarScroll.topAnchor.constraint(equalTo: sidebarBackground.topAnchor, constant: 10),
+            sidebarScroll.bottomAnchor.constraint(equalTo: sidebarBackground.bottomAnchor),
+            sidebarScroll.leadingAnchor.constraint(equalTo: sidebarBackground.leadingAnchor),
+            sidebarScroll.trailingAnchor.constraint(equalTo: sidebarBackground.trailingAnchor),
         ])
+        for pane in panes {
+            pane.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(pane)
+            NSLayoutConstraint.activate([
+                pane.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.paneTopMargin),
+                pane.leadingAnchor.constraint(equalTo: sidebarBackground.trailingAnchor, constant: 28),
+                // Keeps a pane that grows wider (longer text, larger type) inside the window.
+                pane.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -28),
+            ])
+        }
+        window.contentView = content
+        window.setContentSize(NSSize(width: 680, height: 560))
+
+        sidebar.reloadData()
+        themeList.reloadData()
+        sidebar.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        showPane(.general)
+    }
+
+    /// A section: its heading with the controls underneath.
+    private func pane(_ title: String, _ body: NSView) -> NSView {
+        let heading = label(title)
+        heading.font = .systemFont(ofSize: 20, weight: .semibold)
+        let stack = NSStackView(views: [heading, body])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 18
+        return stack
+    }
+
+    private func grid(_ rows: [[NSView]]) -> NSGridView {
+        let grid = NSGridView(views: rows)
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
         grid.rowSpacing = 12
         grid.columnSpacing = 10
-        grid.translatesAutoresizingMaskIntoConstraints = false
+        return grid
+    }
 
-        let content = NSView()
-        content.addSubview(grid)
+    private func configure(_ table: NSTableView, rowHeight: CGFloat) {
+        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("column")))
+        table.headerView = nil
+        table.rowHeight = rowHeight
+        table.allowsEmptySelection = false
+        table.backgroundColor = .clear
+        table.dataSource = self
+        table.delegate = self
+    }
+
+    private func scroll(for table: NSTableView) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = false
+        return scroll
+    }
+}
+
+extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        tableView === sidebar ? Pane.allCases.count : Theme.allCases.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let image: NSImage?
+        let title: String
+        if tableView === sidebar {
+            let pane = Pane.allCases[row]
+            image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: nil)
+            title = pane.title
+        } else {
+            let theme = Theme.allCases[row]
+            image = theme.swatch
+            title = theme.title
+        }
+
+        let cell = ThemedCellView()
+        let imageView = NSImageView()
+        imageView.image = image
+        // Sidebar symbols are template images; tint them like the text.
+        imageView.contentTintColor = colors.text
+        let label = NSTextField(labelWithString: title)
+        cell.imageView = imageView
+        cell.textField = label
+        cell.textColor = colors.text
+        cell.selectedTextColor = colors.selectionText
+        let stack = NSStackView(views: [imageView, label])
+        stack.spacing = tableView === sidebar ? 6 : 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(stack)
         NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: content.topAnchor, constant: 22),
-            grid.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -22),
-            grid.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            grid.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+            stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
-        window.contentView = content
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let rowView = ThemedRowView()
+        rowView.selectionColor = colors.selection
+        return rowView
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard let table = notification.object as? NSTableView, table.selectedRow >= 0 else { return }
+        if table === sidebar {
+            showPane(Pane.allCases[table.selectedRow])
+        } else {
+            let theme = Theme.allCases[table.selectedRow]
+            guard theme != Preferences.theme else { return }
+            Preferences.theme = theme
+            applyTheme()
+            onThemeChange?()
+        }
+    }
+}
+
+/// A list row whose highlight is the theme's selection colour.
+private final class ThemedRowView: NSTableRowView {
+    var selectionColor: NSColor = .selectedContentBackgroundColor
+
+    // Always report "emphasized", so the highlight and the cell's text colour
+    // do not change with which list has keyboard focus.
+    override var isEmphasized: Bool {
+        get { true }
+        set {}
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        selectionColor.setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 6, yRadius: 6).fill()
+    }
+}
+
+/// A list cell that switches its text and symbol colour on the highlighted row.
+private final class ThemedCellView: NSTableCellView {
+    var textColor: NSColor = .labelColor {
+        didSet { applyColors() }
+    }
+    var selectedTextColor: NSColor = .alternateSelectedControlTextColor {
+        didSet { applyColors() }
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
+
+    private func applyColors() {
+        let color = backgroundStyle == .emphasized ? selectedTextColor : textColor
+        textField?.textColor = color
+        imageView?.contentTintColor = color
     }
 }
 

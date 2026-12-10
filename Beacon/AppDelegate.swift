@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkey: HotkeyManager?
     private var doubleTap: ModifierDoubleTap?
     private var doubleTapActive = false
+    /// Runs while double-tap is waiting for Accessibility access.
+    private var accessibilityTimer: Timer?
     private var statusItem: NSStatusItem?
     private var showItem: NSMenuItem?
     private lazy var settings = makeSettings()
@@ -34,16 +36,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("Beacon: could not register the hotkey %@; choose another in Settings", Preferences.hotkey.displayString)
         }
         if !startDoubleTap(Preferences.doubleTap) {
-            NSLog("Beacon: double-tap is off until Beacon is allowed under Privacy & Security > Accessibility; relaunch after granting")
+            NSLog("Beacon: double-tap is off until Beacon is allowed under Privacy & Security > Accessibility")
         }
 
         // Development aids: `Beacon --show [query]` opens the launcher straight
-        // away, optionally with a query already typed; `--settings` opens Settings.
+        // away, optionally with a query already typed; `--settings [section]` opens
+        // Settings, optionally on a named section.
         let arguments = CommandLine.arguments
         if let flag = arguments.firstIndex(of: "--show") {
             launcher.show(query: arguments.dropFirst(flag + 1).first ?? "")
         }
-        if arguments.contains("--settings") { showSettings() }
+        if let flag = arguments.firstIndex(of: "--settings") {
+            settings.show(doubleTapActive: doubleTapActive, pane: arguments.dropFirst(flag + 1).first)
+        }
         #if SELFTEST
         if arguments.contains("--selftest") { SelfTest.run(launcher) }
         #endif
@@ -52,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotkey?.unregister()
         doubleTap?.stop()
+        launcher.shutdown()
         indexer.stop()
     }
 
@@ -82,11 +88,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         doubleTap?.stop()
         doubleTap = nil
         doubleTapActive = false
-        guard let flag = choice.flag else { return true }
+        guard let flag = choice.flag else {
+            watchForAccessibility(needed: false)
+            return true
+        }
         let monitor = ModifierDoubleTap(modifier: flag) { [weak self] in self?.launcher.toggle() }
         doubleTap = monitor
         doubleTapActive = monitor.start()
+        watchForAccessibility(needed: !doubleTapActive)
         return doubleTapActive
+    }
+
+    /// While double-tap is waiting for the user to allow Beacon under
+    /// Accessibility, look every couple of seconds whether they have, and
+    /// switch it on as soon as they do: no quitting and reopening.
+    private func watchForAccessibility(needed: Bool) {
+        accessibilityTimer?.invalidate()
+        accessibilityTimer = nil
+        guard needed else { return }
+        accessibilityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, AXIsProcessTrusted() else { return }
+                if self.startDoubleTap(Preferences.doubleTap) { self.settings.doubleTapDidBecomeActive() }
+            }
+        }
     }
 
     private func makeSettings() -> SettingsWindowController {
@@ -106,6 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateShowItemTitle()
             return true
         }
+        settings.onThemeChange = { [weak self] in self?.launcher.applyTheme() }
+        settings.onHintsChange = { [weak self] in self?.launcher.hintsPreferenceChanged() }
+        settings.onExcludedChange = { [weak self] in self?.launcher.excludedFoldersChanged() }
         settings.onDoubleTapChange = { [weak self] choice in
             guard let self else { return false }
             Preferences.doubleTap = choice

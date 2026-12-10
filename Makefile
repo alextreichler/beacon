@@ -3,11 +3,13 @@ APP     := build/Beacon.app
 BIN     := $(APP)/Contents/MacOS/Beacon
 SOURCES := $(wildcard Beacon/*.swift)
 ARCH    := $(shell uname -m)
-# "-" is an ad-hoc signature. macOS ties the Accessibility grant to the
-# signature, and an ad-hoc one changes on every build, so the grant has to be
-# re-given after each rebuild. Pass a real identity to keep it:
+# macOS ties the Accessibility and folder-access grants to the code signature.
+# An ad-hoc signature ("-") changes on every build, so those grants have to be
+# given again after each rebuild; a real identity keeps them. If the keychain
+# holds an "Apple Development" identity it is used automatically, otherwise
+# the build falls back to ad-hoc. To choose one yourself:
 #   make install SIGN="Apple Development: ..."
-SIGN    ?= -
+SIGN    ?= $(or $(shell security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1),-)
 
 .PHONY: build run install icon test clean
 
@@ -34,7 +36,7 @@ icon:
 # The panel flashes on screen for about a second.
 test:
 	mkdir -p build/test
-	swiftc -D SELFTEST -parse-as-library -swift-version 6 \
+	swiftc -O -D SELFTEST -parse-as-library -swift-version 6 \
 		-target $(ARCH)-apple-macos14.0 $(SOURCES) tools/SelfTest.swift -o build/test/Beacon
 	build/test/Beacon --selftest -doubleTapKey off
 

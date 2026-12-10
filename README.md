@@ -3,11 +3,13 @@
 A minimal, fast launcher and file browser for macOS, written in pure Swift and AppKit with no dependencies.
 
 - Press **Option + Space** (or double-tap **Command**) to open the search panel.
-- Type to find apps: matches prefixes, word initials (`vsc` finds Visual Studio Code) and substrings.
+- Type to find apps: matches prefixes, word initials (`vsc` finds Visual Studio Code) and substrings, and puts the apps you open most first.
 - Type a path to browse files, newest first, with names coloured by type.
 - **Up/Down** to move, **Return** to open, **Escape** to dismiss.
 - Open the panel with nothing typed to see what you opened last.
-- Preview files with Quick Look, copy their path, or open them in Terminal or another app.
+- Type `quit` or `close` to list running apps or open windows and shut them from the keyboard; `eject`, `lock`, `sleep`, `emptytrash` and `dark` do what they say.
+- Type a sum (`1920*1080`, `0xff << 4`) to get the answer.
+- Preview files with Quick Look, copy them or their path, drag them into other apps, move them to the Trash, or open them in Terminal or another app.
 - Newly installed or removed apps show up immediately; no restart or re-index needed.
 
 Requires macOS 14 or later.
@@ -18,10 +20,13 @@ Requires macOS 14 or later.
 
 The launcher behaves like a shell that starts in your home folder:
 
-- A bare word (`doc`) shows matching apps first, then matching files and folders in `~`.
+- A bare word (`doc`) shows matching apps first, then matching files and folders in `~`, then files with that name anywhere in your home folder.
 - Anything with a slash is a path: `Documents/inv` is relative to `~`, while `/usr/lo` and `~/Documents/` are absolute.
 - Keep typing to filter the current folder. Start the name with `.` to include hidden files.
 - A folder lists its most recently modified entries first.
+- File search uses Beacon's own index of file names in your home folder and does not depend on Spotlight. The index is built in the background the first time Beacon runs (the search field says "Indexing files…" until it is complete), saved, and from then on loaded at launch and brought up to date with whatever changed in between. Matches from other folders show which folder they are in.
+- The letters that matched are drawn heavier in each row.
+- When there are more rows than fit, the search field shows how many and the list scrolls.
 - Each file or folder shows its modified date and size, with names coloured by type: folders blue, symlinks teal, executables green, images purple, audio and video pink, archives orange.
 
 | Key | Action |
@@ -32,16 +37,54 @@ The launcher behaves like a shell that starts in your home folder:
 | **Tab** or **Right** | Step into the selected folder, or complete a file name |
 | **Left** or **Backspace** after a slash | Go up one folder |
 | **Space** or **Command + Y** | Quick Look the selected item; arrow keys keep moving the selection underneath |
+| **Command + 1** to **Command + 8** | Open the row with that number |
 | **Shift + Command + C** | Copy the selected item's path |
-| **Command + T** | Open Terminal in the selected folder (or the item's folder) |
+| **Option + Command + C** | Copy the item itself, to paste into a folder, a mail or a chat |
+| **Command + Delete** | Move the selected file or folder to the Trash (see below) |
+| **Command + T** | Open the selected folder (or the item's folder) in your terminal app |
 | **Command + O** or right-click | Show all actions, including **Open With** |
 | **Escape** | Close the preview, or dismiss the launcher |
 
 Space only triggers Quick Look when the field is empty or ends in a slash, so it can still be typed in a name.
 
+Command + Delete normally clears the search field, so it only moves something to the Trash while you are browsing a folder (the query contains a slash) and either nothing is typed after the last slash or you have picked a row with the arrow keys. **Move to Trash** is always available in the actions menu.
+
+Rows can be dragged out of the launcher and dropped into other apps, like files from Finder.
+
+You don't need to memorise these. Hover the keyboard icon at the right of the search field to see every shortcut, and after three idle seconds a line at the bottom of the panel lists the keys for the selected item (this can be turned off in Settings).
+
 With nothing typed, the panel lists the last eight apps and files you opened through Beacon.
 
-The first time you browse into Desktop, Documents or Downloads, macOS asks whether Beacon may access that folder.
+The first time Beacon reads Desktop, Documents or Downloads, macOS asks whether it may access that folder. Because the file index covers your home folder, expect those prompts shortly after the first launch. Hidden files, `~/Library`, and dependency or build folders such as `node_modules` are not indexed; you can leave out more folders under Settings > Files.
+
+### Sums
+
+Type a calculation and its answer appears as the first row; **Return** copies it.
+
+- Operators: `+ - * / %`, `^` or `**` for powers, parentheses, and `& | << >> ~` on whole numbers.
+- Numbers can be decimal, hex (`0xff`) or binary (`0b1010`), and can carry a size: `4gb / 512kb` (k, m, g and t are steps of 1024).
+- Whole-number answers are also shown with thousands separators and in hex.
+
+### Commands
+
+A few words turn the launcher into a list of things to act on:
+
+| Type | Lists | Return |
+| --- | --- | --- |
+| `quit` | Running apps | Quits the selected one |
+| `forcequit` | Running apps | Force-quits it; unsaved changes are lost |
+| `close` | Open windows across all apps | Closes the selected one |
+| `eject` | External disks and mounted disk images | Ejects it |
+| `lock` | | Locks the screen |
+| `sleep` | | Puts the Mac to sleep |
+| `emptytrash` | | Asks Finder to empty the Trash |
+| `dark` | | Switches macOS between light and dark |
+
+- Keep typing to narrow a list (`quit saf`, `close inbox`).
+- The `quit`, `forcequit`, `close` and `eject` lists stay open so you can deal with several in a row; press **Escape** when done.
+- `quit` and `close` are the polite versions: an app or window with unsaved changes will still ask before closing.
+- `close` needs the Accessibility permission (the same one double-tap uses), and offers to open the setting if it is missing.
+- `emptytrash` and `dark` work by asking Finder and System Events, so macOS asks once whether Beacon may control them.
 
 ### Editing keys
 
@@ -60,11 +103,20 @@ The search field accepts terminal-style keys:
 
 ### Settings
 
-Choose **Settings…** from the menu bar icon to change the shortcuts:
+Choose **Settings…** from the menu bar icon. Sections are listed on the left:
 
-- **Open launcher:** click the button and press the combination you want. It must include Command, Option or Control.
-- **Double-tap:** Off, Command, Option, Control or Shift.
-- **Open Beacon at login:** adds or removes Beacon as a login item.
+- **General**
+  - **Terminal:** the app Command + T opens folders in. Installed terminals are listed; **Choose…** picks any other app.
+  - **Open Beacon at login:** adds or removes Beacon as a login item.
+- **Shortcuts**
+  - **Open launcher:** click the button and press the combination you want. It must include Command, Option or Control.
+  - **Double-tap:** Off, Command, Option, Control or Shift.
+  - **Show shortcut hints in the launcher:** the line of keys that appears after three idle seconds.
+  - A reference list of every launcher shortcut.
+- **Files:** folders to leave out of file search.
+- **Appearance:** pick a theme; it applies immediately.
+  - **Match System** (the default, which follows macOS light and dark mode), **Light**, **Dark**
+  - **Catppuccin Mocha**, **Catppuccin Latte**, **Dracula**, **Nord**, **Gruvbox Dark**, **Gruvbox Light**
 
 To use **Command + Space**, first free it from Spotlight under System Settings > Keyboard > Keyboard Shortcuts… > Spotlight, then record it in Beacon's settings.
 
@@ -83,9 +135,9 @@ Beacon runs in the menu bar and has no Dock icon. To start it at login, tick **O
 
 ### Double-tap permission
 
-Option + Space works out of the box. Double-tap needs the Accessibility permission: allow Beacon under System Settings > Privacy & Security > Accessibility, then quit and reopen it.
+Option + Space works out of the box. Double-tap needs the Accessibility permission: allow Beacon under System Settings > Privacy & Security > Accessibility. Beacon notices within a couple of seconds and switches double-tap on; there is no need to restart it.
 
-The build is ad-hoc signed, so macOS treats each rebuild as a new app and the permission has to be granted again after every `make install`. To keep it across rebuilds, sign with your own certificate:
+macOS ties that permission to the app's code signature. If your keychain holds an "Apple Development" certificate, `make` signs with it and the permission survives rebuilds. Otherwise the build is ad-hoc signed, macOS treats each rebuild as a new app, and the permission has to be granted again after every `make install`. To choose a certificate yourself:
 
 ```sh
 make install SIGN="Apple Development: Your Name (TEAMID)"
@@ -102,7 +154,7 @@ make install SIGN="Apple Development: Your Name (TEAMID)"
 | `make test` | Drives the launcher with synthetic key presses and checks the results |
 | `make clean` | Removes `build/` |
 
-`build/Beacon.app/Contents/MacOS/Beacon --show [query]` opens the launcher immediately, optionally with a query typed, and prints errors to the terminal. `--settings` opens the settings window.
+`build/Beacon.app/Contents/MacOS/Beacon --show [query]` opens the launcher immediately, optionally with a query typed, and prints errors to the terminal. `--settings [section]` opens the settings window, optionally on a named section.
 
 ## Layout
 
@@ -114,6 +166,10 @@ make install SIGN="Apple Development: Your Name (TEAMID)"
 | `Beacon/AppIndexer.swift` | Scans app folders and watches them with FSEvents |
 | `Beacon/FuzzyMatcher.swift` | Scoring and ranking |
 | `Beacon/Settings.swift` | Saved preferences and the settings window |
+| `Beacon/Theme.swift` | Themes and their colour palettes |
 | `Beacon/FileBrowser.swift` | Folder listing for browse mode |
+| `Beacon/Commands.swift` | `quit`, `close`, `eject` and the other commands |
+| `Beacon/FileSearch.swift` | File-name index of the home folder, saved between launches, and search over it |
+| `Beacon/Calculator.swift` | Works out sums typed into the search field |
 | `tools/SelfTest.swift` | Key-press driven checks, run by `make test` |
 | `tools/make-icon.swift` | Renders the app icon |

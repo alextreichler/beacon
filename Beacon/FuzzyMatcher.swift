@@ -21,7 +21,14 @@ struct FuzzyMatcher {
 
     /// Returns up to `limit` best matches. `apps` must be sorted by name, which
     /// makes equal scores come out alphabetically.
-    mutating func search(_ rawQuery: String, in apps: ContiguousArray<AppItem>, limit: Int = 8) -> [AppItem] {
+    ///
+    /// `boost` adds points per path (see `Frecency`). It is capped below the
+    /// gap between tiers, so it reorders matches of the same kind (among
+    /// names starting with "s", the one opened most wins) without letting a
+    /// weak match overtake a strong one.
+    mutating func search(
+        _ rawQuery: String, in apps: ContiguousArray<AppItem>, limit: Int = 8, boost: [String: Int] = [:]
+    ) -> [AppItem] {
         let query = Array(rawQuery.trimmingCharacters(in: .whitespaces).lowercased().utf8)
         // Spaces only separate words in the query; the boundary matcher ignores them.
         let compact = query.filter { $0 != UInt8(ascii: " ") }
@@ -29,23 +36,61 @@ struct FuzzyMatcher {
 
         hits.removeAll(keepingCapacity: true)
         for index in apps.indices {
-            let score = self.score(query: query, compact: compact, item: apps[index])
-            if score > 0 { hits.append((score, index)) }
+            var score = self.score(query: query, compact: compact, item: apps[index])
+            guard score > 0 else { continue }
+            if !boost.isEmpty, score < 10_000, let extra = boost[apps[index].bundlePath] { score += extra }
+            hits.append((score, index))
         }
         hits.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
         return hits.prefix(limit).map { apps[$0.index] }
     }
 
     /// 0 means no match. `query` is lowercased UTF-8; `compact` is `query` without spaces.
+    /// An item scores as its best name.
     mutating func score(query: [UInt8], compact: [UInt8], item: AppItem) -> Int {
-        Self.withBytes(item.loweredName) { lowered in
-            Self.withBytes(item.name) { original in
+        var best = score(query: query, compact: compact, name: item.name, lowered: item.loweredName)
+        for alternate in item.alternates {
+            best = max(best, score(query: query, compact: compact, name: alternate, lowered: alternate))
+        }
+        return best
+    }
+
+    mutating func score(query: [UInt8], compact: [UInt8], name: String, lowered: String) -> Int {
+        Self.withBytes(lowered) { lowered in
+            Self.withBytes(name) { original in
                 // Case transitions ("QuickTime", "GitHub") are word starts too, but
                 // they can only be read off the original name when lowercasing kept
                 // every byte in place (true for everything but a few exotic letters).
                 let cased = original.count == lowered.count ? original : nil
                 return Self.score(query, compact, lowered, cased, &wordStarts)
             }
+        }
+    }
+
+    /// The parts of `name` that `rawQuery` matched, for highlighting. Follows
+    /// the same order of preference as scoring. Only called for rows on
+    /// screen, so it costs nothing during the search itself.
+    mutating func matchedRanges(_ rawQuery: String, in name: String) -> [NSRange] {
+        let query = Array(rawQuery.trimmingCharacters(in: .whitespaces).lowercased().utf8)
+        let compact = query.filter { $0 != UInt8(ascii: " ") }
+        var lowered = name.lowercased()
+        lowered.makeContiguousUTF8()
+        // Byte offsets in the lowercased name only carry over to the original
+        // when lowercasing kept every byte in place.
+        guard !compact.isEmpty, lowered.utf8.count == name.utf8.count else { return [] }
+
+        let byteRanges: [Range<Int>] = Self.withBytes(lowered) { lowered in
+            Self.withBytes(name) { original in
+                Self.locate(query, compact, lowered, original, &wordStarts)
+            }
+        }
+        let utf8 = name.utf8
+        return byteRanges.compactMap { range in
+            guard let start = utf8.index(utf8.startIndex, offsetBy: range.lowerBound, limitedBy: utf8.endIndex),
+                  let end = utf8.index(utf8.startIndex, offsetBy: range.upperBound, limitedBy: utf8.endIndex),
+                  start.samePosition(in: name) != nil, end.samePosition(in: name) != nil
+            else { return nil }
+            return NSRange(start..<end, in: name)
         }
     }
 
@@ -90,6 +135,56 @@ struct FuzzyMatcher {
             return 3_000 - min(substringAt, 400) - lengthPenalty
         }
         return 0
+    }
+
+    /// Where the match is, as byte ranges; the counterpart of `score`.
+    private static func locate(
+        _ query: [UInt8], _ compact: [UInt8],
+        _ name: UnsafeBufferPointer<UInt8>, _ cased: UnsafeBufferPointer<UInt8>?,
+        _ wordStarts: inout [Int]
+    ) -> [Range<Int>] {
+        let n = name.count, m = query.count
+        var substringAt = -1
+        if m <= n {
+            var i = 0
+            while i <= n - m {
+                if name[i] == query[0], occurs(query, in: name, at: i) {
+                    if i == 0 || isWordStart(name, cased, i) { return [i..<i + m] }
+                    if substringAt < 0 { substringAt = i }
+                }
+                i += 1
+            }
+        }
+        wordStarts.removeAll(keepingCapacity: true)
+        for i in 0..<n where isWordStart(name, cased, i) { wordStarts.append(i) }
+        for firstWord in wordStarts.indices {
+            if let ranges = boundaryRanges(compact, 0, name, wordStarts, firstWord) { return ranges }
+        }
+        return substringAt >= 0 ? [substringAt..<substringAt + m] : []
+    }
+
+    /// `boundaryMatch`, but reporting which bytes of which words were used.
+    private static func boundaryRanges(
+        _ query: [UInt8], _ qi: Int,
+        _ name: UnsafeBufferPointer<UInt8>, _ starts: [Int], _ word: Int
+    ) -> [Range<Int>]? {
+        if qi == query.count { return [] }
+        if word >= starts.count { return nil }
+        let start = starts[word]
+        let end = word + 1 < starts.count ? starts[word + 1] : name.count
+        var longest = 0
+        while qi + longest < query.count, start + longest < end,
+              name[start + longest] == query[qi + longest] {
+            longest += 1
+        }
+        var take = longest
+        while take >= 1 {
+            if let rest = boundaryRanges(query, qi + take, name, starts, word + 1) {
+                return [start..<start + take] + rest
+            }
+            take -= 1
+        }
+        return qi > 0 ? boundaryRanges(query, qi, name, starts, word + 1) : nil
     }
 
     /// Tries to consume `query[qi...]` using prefixes of words `word...`.

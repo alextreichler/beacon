@@ -35,16 +35,44 @@ enum SelfTest {
 
     private static func runChecks(_ launcher: LauncherPanelController) {
         Recents.clear()
-        defer { Recents.clear() }
+        Frecency.clear()
+        defer {
+            Recents.clear()
+            Frecency.clear()
+        }
         clear()
         check(rows().isEmpty, "with no history, an empty field shows nothing")
 
         // --- app search and selection
         type("term")
         check(rows().first == "Terminal", "typing 'term' finds Terminal: \(rows())")
+        check(highlighted(row: 0) == "Term", "the matched letters are highlighted: '\(highlighted(row: 0))'")
+        clear()
+        type("vsc")
+        if rows().first == "Visual Studio Code" {
+            check(highlighted(row: 0) == "VSC", "initials are highlighted for an acronym match: '\(highlighted(row: 0))'")
+        }
+        clear()
+
+        // --- apps opened often come first among equal matches
+        type("t")
+        let unboosted = rows()
+        if let terminal = unboosted.firstIndex(of: "Terminal"), terminal > 0 {
+            for _ in 0..<3 { Frecency.record("/System/Applications/Utilities/Terminal.app") }
+            launcher.hide()
+            launcher.show()
+            type("t")
+            check(rows().first == "Terminal", "after opening Terminal a few times, 't' puts it first (was row \(terminal)): \(rows().prefix(3))")
+            Frecency.clear()
+            launcher.hide()
+            launcher.show()
+        } else {
+            print("skip  usage ranking (Terminal is not a lower-ranked match for 't': \(unboosted.prefix(3)))")
+        }
         clear()
         type("s")
         check(rows().count == 8, "'s' fills all 8 rows (\(rows().count))")
+        check(badges() == (1...8).map { "⌘\($0)" }, "rows are numbered ⌘1 to ⌘8: \(badges())")
         key(.down); key(.down)
         check(table.selectedRow == 2, "Down twice selects row 2 (\(table.selectedRow))")
         key(.up)
@@ -108,6 +136,16 @@ enum SelfTest {
         control("w")
         check(text == root + "/", "Ctrl-W in a path deletes the last segment: '\(text.dropFirst(root.count))'")
         control("u")
+        type(root + "/be")
+        check(highlighted(row: 0) == "be", "the filter is highlighted in a folder listing: '\(highlighted(row: 0))'")
+        send("\u{7F}", plain: "\u{7F}", code: 51, flags: .command)
+        check(fm.fileExists(atPath: root + "/beta.txt"),
+              "Command-Delete while typing a name does not trash the first match")
+        control("u")
+        type(root + "/")
+        command("1")
+        check(text == root + "/Alpha/", "Command-1 opens the first row (here: enters the folder)")
+        control("u")
         type(root + "/.")
         check(rows().first == ".hidden", "a leading dot shows dot-files: \(rows())")
         clear()
@@ -135,7 +173,7 @@ enum SelfTest {
         Recents.record("/System/Applications/Calculator.app")
         type("x"); clear()
         check(rows() == ["Calculator", "beta.txt"], "an empty field lists recent items, newest first: \(rows())")
-        check(subtitles().last?.hasSuffix("/beta.txt") == true, "a recent file shows where it is")
+        check(subtitles().last?.hasSuffix((root as NSString).lastPathComponent) == true, "a recent file shows which folder it is in: \(subtitles().last ?? "nil")")
         try? fm.removeItem(atPath: root + "/beta.txt")
         type("x"); clear()
         check(rows() == ["Calculator"], "a deleted file drops out of recents: \(rows())")
@@ -155,6 +193,109 @@ enum SelfTest {
               "'Projects/be' is read as ~/Projects/ filtered by 'be'")
         check(relative?.parent == "" && BrowseQuery("/")?.parent == nil && BrowseQuery("~/a/")?.parent == "~/",
               "going up from a relative folder returns to an empty query")
+
+        // --- file search (the index is still being built when this starts, and
+        // the new file is picked up through FSEvents once that finishes)
+        let needleFolder = NSHomeDirectory() + "/beacon-selftest-\(ProcessInfo.processInfo.processIdentifier)"
+        let needle = "beaconneedle\(ProcessInfo.processInfo.processIdentifier).txt"
+        try? fm.createDirectory(atPath: needleFolder + "/deeper", withIntermediateDirectories: true)
+        fm.createFile(atPath: needleFolder + "/deeper/" + needle, contents: Data("x".utf8))
+        defer { try? fm.removeItem(atPath: needleFolder) }
+        var found = false
+        for _ in 0..<40 where !found {
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            clear(); type("beaconneedle")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.7))
+            found = rows().contains(needle)
+        }
+        check(found, "a bare word finds a file two folders down in the home folder")
+        if let row = rows().firstIndex(of: needle) {
+            check(subtitles()[row].hasSuffix("/deeper"), "and says which folder it is in: \(subtitles()[row].suffix(30))")
+            for _ in 0..<row { key(.down) }
+            key(.tab)
+            check(text.hasSuffix("/deeper/" + needle) && text.hasPrefix("~/"), "Tab on a search match fills in its full path")
+        }
+        clear()
+
+        // --- sums
+        let sums: [(String, String?)] = [
+            ("1920*1080", "2073600"), ("0xff << 4", "4080"), ("4096 / 64", "64"), ("2^10", "1024"),
+            ("1.5gb / 4kb", "393216"), ("7/2", "3.5"), ("(1+2)*3", "9"), ("-2^2", "-4"), ("10 % 3", "1"),
+            ("0b101 | 0b010", "7"), ("4gb", "4294967296"), ("42", nil), ("term", nil), ("1/0", nil),
+            ("3 +", nil), ("2024", nil),
+        ]
+        for (sum, expected) in sums {
+            let answer = Calculator.evaluate(sum)?.text
+            check(answer == expected, "'\(sum)' gives \(expected ?? "no answer") (\(answer ?? "no answer"))")
+        }
+        type("1920*1080")
+        check(rows().first == "= 2073600", "a sum shows its answer as the first row: \(rows())")
+        check(subtitles().first?.hasPrefix("2,073,600 · 0x1FA400") == true, "with grouped and hex forms: \(subtitles().first ?? "")")
+        clear()
+
+        // --- commands (nothing is actually quit, closed, locked or put to sleep here)
+        type("forcequit")
+        check(!rows().isEmpty && subtitles().allSatisfy { $0.hasPrefix("Force quit") },
+              "'forcequit' lists running apps and warns about unsaved changes")
+        clear()
+        for (verb, row) in [("lock", "Lock Screen"), ("sleep", "Sleep"), ("emptytrash", "Empty Trash"), ("dark", "Toggle Dark Mode")] {
+            type(verb)
+            check(rows() == [row], "'\(verb)' offers a single row: \(rows())")
+            clear()
+        }
+        type("eject")
+        check(subtitles().allSatisfy { $0.hasPrefix("Eject /Volumes/") }, "'eject' lists only mounted volumes (\(rows().count) found)")
+        clear()
+        type("quit")
+        let running = rows()
+        check(!running.isEmpty && !running.contains("Finder"), "'quit' lists running apps, without Finder (\(running.count) found)")
+        check(subtitles().first == "Quit application", "each row says what Return will do")
+        if let first = running.first {
+            type(" " + first.prefix(3).lowercased())
+            check(rows().contains(first) && rows().count <= running.count, "typing after 'quit' narrows the list")
+        }
+        clear()
+        type("quitter")
+        check(!subtitles().contains("Quit application"), "'quitter' is an ordinary search, not a command")
+        clear()
+        type("close")
+        wait(1.5)   // windows are gathered in the background
+        // Which of the two it shows depends on whether this process has been
+        // granted Accessibility access (it inherits the terminal's).
+        if AXIsProcessTrusted() {
+            check(!rows().isEmpty && subtitles().allSatisfy { $0.hasSuffix("close window") },
+                  "'close' lists open windows (\(rows().count) found), each labelled with its app")
+        } else {
+            check(rows() == ["Allow Accessibility access to list windows"],
+                  "without Accessibility access, 'close' explains what is needed")
+        }
+        clear()
+
+        // --- shortcut hints
+        Preferences.showHints = true
+        defer { UserDefaults.standard.removeObject(forKey: "showHints") }
+        launcher.hide(); launcher.show()
+        type("term")
+        check(hint == nil, "no hint line while typing")
+        RunLoop.current.run(until: Date().addingTimeInterval(3.3))
+        check(hint?.contains("↩ Open") == true && hint?.contains("⌘O Actions") == true,
+              "after 3 idle seconds the hint line lists keys for the selected app: \(hint ?? "none")")
+        clear(); type(root + "/")
+        check(hint?.contains("Enter") == true, "the hint follows the selection (folder): \(hint ?? "none")")
+        launcher.hide(); launcher.show()
+        check(hint == nil, "reopening starts without the hint")
+        Preferences.showHints = false
+        RunLoop.current.run(until: Date().addingTimeInterval(3.3))
+        check(hint == nil, "with hints switched off it never appears")
+        Preferences.showHints = true
+
+        let icon = find(HoverImageView.self, in: panel.contentView!, where: { _ in true })
+        icon?.onHover?(true)
+        check(panel.childWindows?.contains { $0.isVisible } == true, "hovering the keyboard icon shows the shortcut sheet")
+        check(panel.isKeyWindow, "the sheet does not take keyboard focus")
+        icon?.onHover?(false)
+        check(panel.childWindows?.contains { $0.isVisible } != true, "leaving the icon hides it")
+        clear()
 
         // --- dismissing
         type("abc")
@@ -203,6 +344,44 @@ enum SelfTest {
     }
 
     private static var text: String { field.stringValue }
+
+    /// The hint line's text, or nil when it is not showing.
+    private static var hint: String? {
+        let labels = panel.contentView?.subviews.compactMap { $0 as? NSTextField } ?? []
+        return labels.first { $0.identifier?.rawValue == "hint" && !$0.isHidden && !$0.stringValue.isEmpty }?.stringValue
+    }
+
+    /// The note beside the search field ("23 items", "Indexing files…").
+    private static var status: String {
+        let labels = panel.contentView?.subviews.compactMap { $0 as? NSTextField } ?? []
+        return labels.first { $0.identifier?.rawValue == "status" }?.stringValue ?? ""
+    }
+
+    /// The Command-number badge on each row.
+    private static func badges() -> [String] {
+        (0..<table.numberOfRows).compactMap { row in
+            let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView
+            let labels = cell?.subviews.compactMap { $0 as? NSTextField } ?? []
+            return labels.count > 2 ? labels[2].stringValue : nil
+        }
+    }
+
+    /// The part of a row's name drawn in the heavier "this matched" weight.
+    private static func highlighted(row: Int) -> String {
+        guard let title = (table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView)?
+            .textField?.attributedStringValue else { return "" }
+        var matched = ""
+        title.enumerateAttribute(.font, in: NSRange(location: 0, length: title.length)) { value, range, _ in
+            if let font = value as? NSFont, font == NSFont.systemFont(ofSize: 15, weight: .heavy) {
+                matched += title.attributedSubstring(from: range).string
+            }
+        }
+        return matched
+    }
+
+    private static func wait(_ seconds: TimeInterval) {
+        RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+    }
 
     private static func rows() -> [String] {
         (0..<table.numberOfRows).compactMap { row in

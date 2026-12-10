@@ -24,6 +24,9 @@
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<!-- Shown when "emptytrash" or "dark" first sends a request to Finder or System Events. -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Beacon asks Finder to empty the Trash and System Events to switch dark mode when you run those commands.</string>
 	<!-- Agent app: no Dock icon, no menu bar of its own. -->
 	<key>LSUIElement</key>
 	<true/>

@@ -5,15 +5,26 @@ import Foundation
 /// folder while browsing. A plain value type so the whole index can be handed
 /// between threads and swapped in one assignment.
 struct AppItem: Sendable, Equatable {
-    enum Kind: Sendable { case app, folder, file }
+    /// `.command` rows act on something that is running (quit an app, close a
+    /// window) instead of opening something on disk; `.calculation` is the
+    /// answer to a sum typed into the search field.
+    enum Kind: Sendable { case app, folder, file, command, calculation }
 
     let name: String
     let loweredName: String
     let bundlePath: String
     let lastModified: Date
     let kind: Kind
+    /// For `.command` rows: which command target the row stands for.
+    let tag: Int
+    /// Other names the item answers to, lowercased: an app's file name when
+    /// it is shown under a localized title, and the names in its Info.plist.
+    let alternates: [String]
 
-    init(name: String, bundlePath: String, lastModified: Date, kind: Kind = .app) {
+    init(
+        name: String, bundlePath: String, lastModified: Date, kind: Kind = .app, tag: Int = 0,
+        alternates: [String] = []
+    ) {
         // Names come from Foundation and may be bridged NSStrings. Forcing native
         // UTF-8 storage here lets the matcher borrow the bytes without copying.
         var name = name
@@ -25,6 +36,12 @@ struct AppItem: Sendable, Equatable {
         self.bundlePath = bundlePath
         self.lastModified = lastModified
         self.kind = kind
+        self.tag = tag
+        self.alternates = alternates.map {
+            var lowered = $0.lowercased()
+            lowered.makeContiguousUTF8()
+            return lowered
+        }
     }
 }
 
@@ -239,12 +256,32 @@ private final class IndexWorker: @unchecked Sendable {
         publish(merged)
     }
 
+    /// The name to show for an app and the other names it should be found by.
+    /// The title is what Finder shows (localized for system apps); the file
+    /// name and the names in the bundle's Info.plist are kept as alternates,
+    /// so "Rechner" and "Calculator" both find the same app.
+    private static func appNames(bundlePath: String, fileName: String) -> (title: String, alternates: [String]) {
+        var title = FileManager.default.displayName(atPath: bundlePath)
+        if title.lowercased().hasSuffix(".app") { title = String(title.dropLast(4)) }
+        if title.isEmpty { title = fileName }
+
+        var candidates = [fileName]
+        if let info = NSDictionary(contentsOfFile: bundlePath + "/Contents/Info.plist") {
+            for key in ["CFBundleDisplayName", "CFBundleName"] {
+                if let value = info[key] as? String { candidates.append(value) }
+            }
+        }
+        var seen: Set<String> = [title.lowercased()]
+        let alternates = candidates.filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+        return (title, alternates)
+    }
+
     /// Lists the `.app` bundles under `root`. Bundles are recorded and never
     /// entered; plain folders are followed a couple of levels. Other roots are
     /// skipped so nested roots (/System/Applications/Utilities) are not scanned twice.
     private static func scan(root: String, skipping otherRoots: Set<String>) -> ContiguousArray<AppItem> {
         let fileManager = FileManager.default
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .contentModificationDateKey]
         let keySet = Set(keys)
         var found = ContiguousArray<AppItem>()
 
@@ -260,15 +297,27 @@ private final class IndexWorker: @unchecked Sendable {
                 let values = try? url.resourceValues(forKeys: keySet)
                 let entryPath = path + "/" + url.lastPathComponent
                 if url.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+                    let names = appNames(bundlePath: entryPath, fileName: url.deletingPathExtension().lastPathComponent)
                     found.append(AppItem(
-                        name: url.deletingPathExtension().lastPathComponent,
+                        name: names.title,
                         bundlePath: entryPath,
-                        lastModified: values?.contentModificationDate ?? .distantPast
+                        lastModified: values?.contentModificationDate ?? .distantPast,
+                        alternates: names.alternates
                     ))
-                } else if depth < maxFolderDepth,
-                          values?.isDirectory == true, values?.isPackage != true,
-                          !otherRoots.contains(entryPath) {
+                    continue
+                }
+                guard depth < maxFolderDepth, !otherRoots.contains(entryPath) else { continue }
+                if values?.isDirectory == true, values?.isPackage != true {
                     walk(url, path: entryPath, depth: depth + 1)
+                } else if values?.isSymbolicLink == true {
+                    // A folder linked in from elsewhere (Nix and dotfile setups
+                    // do this in ~/Applications). The listing reports the link
+                    // itself, so look at what it points to.
+                    let target = url.resolvingSymlinksInPath()
+                    let targetValues = try? target.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                    if targetValues?.isDirectory == true, targetValues?.isPackage != true {
+                        walk(target, path: entryPath, depth: depth + 1)
+                    }
                 }
             }
         }

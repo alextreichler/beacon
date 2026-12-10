@@ -1,5 +1,6 @@
 import AppKit
 import Quartz   // QLPreviewPanel (Quick Look)
+import UniformTypeIdentifiers
 
 private enum Layout {
     static let width: CGFloat = 680
@@ -11,6 +12,10 @@ private enum Layout {
     static let maxRows = 8
     /// Browsing lists a whole folder and scrolls, up to this many entries.
     static let browseLimit = 500
+    /// Height of the shortcut-hint line at the bottom, when it is showing.
+    static let hintHeight: CGFloat = 26
+    /// Idle time before the hint line appears.
+    static let hintDelay: TimeInterval = 3
 }
 
 // MARK: - Panel
@@ -78,16 +83,47 @@ final class LauncherPanelController: NSObject {
     private let indexer: AppIndexer
     private let panel = LauncherPanel()
     private let searchField = NSTextField()
+    private let searchIcon = NSImageView()
     private let separator = NSBox()
+    /// A flat fill laid over the system background for themes with their own
+    /// background colour; hidden for the macOS light and dark looks.
+    private let themeBackground = NSView()
+    private let backgroundView = NSVisualEffectView()
+    private var colors = ThemeColors.system
+    /// Small note beside the search field: how many rows there are when they
+    /// do not all fit, and whether the file index is still being built.
+    private let statusLabel = NSTextField(labelWithString: "")
+
+    /// Keyboard icon at the right of the search field; hovering shows every shortcut.
+    private let shortcutsIcon = HoverImageView()
+    private var shortcutSheet: NSPanel?
+    /// One line of shortcuts for the selected item, shown after an idle pause.
+    private let hintLabel = NSTextField(labelWithString: "")
+    private let hintSeparator = NSBox()
+    private var hintVisible = false
     private let scrollView = NSScrollView()
     private let tableView = NSTableView()
     private var listHeight: NSLayoutConstraint!
 
     private var matcher = FuzzyMatcher()
     private let browser = FileBrowser()
+    private let commands = CommandProvider()
+    private let fileSearch = FileSearch()
+    /// Set while the query is a command ("quit ...", "close ...").
+    private var commandQuery: CommandQuery?
     /// The current query read as a location on disk; nil when the field is empty.
     private var browseQuery: BrowseQuery?
     private var results: [AppItem] = []
+    /// The answer, when the query is a sum; it is shown as the first row.
+    private var calculation: Calculator.Result?
+    /// Extra points for apps opened often and recently; read when the panel opens.
+    private var boosts: [String: Int] = [:]
+    /// Used only to work out which characters of a name to highlight.
+    private var highlighter = FuzzyMatcher()
+    /// When each indexed app was last modified, to tell which icons are stale.
+    private var appStamps: [String: Date] = [:]
+    /// True once the arrow keys have moved the selection since the last keystroke.
+    private var selectionMovedByUser = false
     /// True while the field is empty and the rows are recently opened items.
     private var showingRecents = false
     /// The file Quick Look is showing, if its panel is up.
@@ -98,21 +134,97 @@ final class LauncherPanelController: NSObject {
 
     /// Top-left corner the panel hangs from; it grows downward as results appear.
     private var anchor = NSPoint.zero
+    /// The panel's width on the screen it was opened on.
+    private var anchorWidth = Layout.width
     private var isHiding = false
-    /// Until this uptime, losing key focus re-focuses the panel instead of
-    /// dismissing it. See `listEntries`.
-    private var keepOpenUntil: TimeInterval = 0
+    /// Set when the panel lost keyboard focus while a folder was still being
+    /// read; focus is taken back when the listing arrives. See `listEntries`.
+    private var refocusWhenListed = false
 
     init(indexer: AppIndexer) {
         self.indexer = indexer
         super.init()
         buildViews()
+        applyTheme()
         icons.onLoad = { [weak self] path, image in self?.showIcon(image, forPath: path) }
         panel.onKeyDown = { [weak self] event in self?.handleShortcut(event) ?? false }
         panel.previewDataSource = self
+        fileSearch.onResults = { [weak self] text, items in self?.addSearchResults(items, for: text) }
+        fileSearch.onIndexingChange = { [weak self] in
+            // The index has just become complete: search again for what is typed.
+            guard let self else { return }
+            if panel.isVisible { updateResults() } else { updateStatus() }
+        }
+        fileSearch.start()
+        icons.isWanted = { [weak self] path in self?.isNearVisible(path) ?? false }
+        browser.onListingReady = { [weak self] in self?.listingArrived() }
+        commands.onUpdate = { [weak self] in
+            guard let self, panel.isVisible, commandQuery != nil else { return }
+            updateResults()
+        }
+        // The quit list follows apps as they actually exit, however long that takes.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(applicationsChanged),
+            name: NSWorkspace.didTerminateApplicationNotification, object: nil
+        )
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(listScrolled),
+            name: NSView.boundsDidChangeNotification, object: scrollView.contentView
+        )
+    }
+
+    /// The list of excluded folders in Settings changed.
+    func excludedFoldersChanged() {
+        fileSearch.setExcluded(Preferences.excludedFolders)
     }
 
     var isVisible: Bool { panel.isVisible }
+
+    /// Stops background work before the app exits.
+    func shutdown() {
+        fileSearch.stop()
+    }
+
+    /// Applies the theme chosen in Settings to everything the panel draws.
+    func applyTheme() {
+        let theme = Preferences.theme
+        colors = theme.colors
+        panel.appearance = theme.appearance
+
+        themeBackground.layer?.backgroundColor = colors.background?.cgColor
+        themeBackground.isHidden = colors.background == nil
+        searchField.textColor = colors.text
+        searchField.placeholderAttributedString = NSAttributedString(
+            string: "Search Beacon",
+            attributes: [
+                .foregroundColor: colors.background == nil
+                    ? NSColor.placeholderTextColor : colors.secondaryText.withAlphaComponent(0.7),
+                .font: searchField.font ?? .systemFont(ofSize: 24, weight: .light),
+            ]
+        )
+        searchIcon.contentTintColor = colors.secondaryText
+        shortcutsIcon.contentTintColor = colors.secondaryText
+        hintLabel.textColor = colors.secondaryText
+        statusLabel.textColor = colors.secondaryText
+        hintSeparator.fillColor = colors.separator
+        refreshBorder()
+        shortcutSheet = nil   // rebuilt in the new colours when next needed
+        separator.fillColor = colors.separator
+        tableView.reloadData()   // rows carry their colours
+    }
+
+    /// A hairline around the panel. The window shadow that normally sets it
+    /// apart all but disappears over a dark window, and a dark theme then
+    /// melts into whatever is behind it.
+    private func refreshBorder() {
+        backgroundView.layer?.borderWidth = 1
+        // Resolved under the panel's own appearance: a layer colour is fixed
+        // at the moment it is set and does not follow light/dark by itself.
+        panel.effectiveAppearance.performAsCurrentDrawingAppearance {
+            backgroundView.layer?.borderColor = colors.separator.cgColor
+        }
+    }
 
     func toggle() {
         if panel.isVisible { hide() } else { show() }
@@ -124,20 +236,32 @@ final class LauncherPanelController: NSObject {
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
         guard let visible = screen?.visibleFrame else { return }
 
-        let width = min(Layout.width, visible.width - 40)
-        anchor = NSPoint(x: visible.midX - width / 2, y: visible.maxY - visible.height * 0.25)
+        // Worked out once here, for the screen the panel is about to appear
+        // on; until it is on screen the panel itself still reports the screen
+        // it was last shown on.
+        anchorWidth = min(Layout.width, visible.width - 40)
+        anchor = NSPoint(x: visible.midX - anchorWidth / 2, y: visible.maxY - visible.height * 0.25)
         browser.invalidate()   // folders may have changed since the last time
+        commands.invalidate()
+        boosts = Frecency.boosts()
+        refreshBorder()   // macOS may have switched between light and dark
         setQuery(query)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(searchField)
         moveCaretToEnd()
+        scheduleHint()
     }
 
     func hide() {
         // orderOut makes the panel resign key, which calls back into hide().
         guard panel.isVisible, !isHiding else { return }
         isHiding = true
+        refocusWhenListed = false
+        fileSearch.cancel()
         closePreview()
+        hideShortcutSheet()
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showHint), object: nil)
+        hintVisible = false
         panel.orderOut(nil)
         setQuery("")
         isHiding = false
@@ -145,7 +269,12 @@ final class LauncherPanelController: NSObject {
 
     /// The index was swapped; refresh what is on screen.
     func indexDidChange() {
-        icons.removeAll()   // a reinstalled app may have a new icon at the same path
+        // A reinstalled app may have a new icon at the same path. Only apps
+        // that changed or went away lose their cached icon; the rest stay.
+        var stamps: [String: Date] = [:]
+        for app in indexer.apps { stamps[app.bundlePath] = app.lastModified }
+        icons.remove(paths: appStamps.keys.filter { stamps[$0] != appStamps[$0] })
+        appStamps = stamps
         if panel.isVisible { updateResults() }
     }
 
@@ -166,9 +295,16 @@ final class LauncherPanelController: NSObject {
 
     private func updateResults() {
         let query = searchField.stringValue
-        browseQuery = BrowseQuery(query)
-        showingRecents = browseQuery == nil
-        if showingRecents {
+        fileSearch.cancel()   // whatever was being searched for is out of date now
+        selectionMovedByUser = false
+        commandQuery = CommandQuery(query)
+        calculation = commandQuery == nil ? Calculator.evaluate(query) : nil
+        // A command is not a path, so none of the browsing keys apply to it.
+        browseQuery = commandQuery == nil ? BrowseQuery(query) : nil
+        showingRecents = browseQuery == nil && commandQuery == nil
+        if let commandQuery {
+            results = commands.results(for: commandQuery, limit: Layout.browseLimit)
+        } else if showingRecents {
             // Nothing typed: offer what was opened last.
             results = Recents.items()
         } else if let browseQuery, browseQuery.namesFolder {
@@ -177,31 +313,109 @@ final class LauncherPanelController: NSObject {
         } else {
             // A bare word: apps first, then matching entries of the home folder
             // in whatever rows are left.
-            results = matcher.search(query, in: indexer.apps, limit: Layout.maxRows)
+            results = matcher.search(query, in: indexer.apps, limit: Layout.maxRows, boost: boosts)
             if let browseQuery, results.count < Layout.maxRows {
                 results += listEntries(browseQuery, limit: Layout.maxRows - results.count)
             }
+            // ...and, a moment later, files with that name from anywhere in the
+            // home folder (see `addSearchResults`).
+            fileSearch.search(query.trimmingCharacters(in: .whitespaces))
+        }
+        if let calculation {
+            // A sum: its answer goes first. The Calculator app lends its icon.
+            results.insert(AppItem(
+                name: "= " + calculation.text, bundlePath: "/System/Applications/Calculator.app",
+                lastModified: .distantPast, kind: .calculation
+            ), at: 0)
         }
         tableView.reloadData()
         if !results.isEmpty {
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             tableView.scrollRowToVisible(0)
         }
+        updateHintText()
+        updateStatus()
         resizeToFitResults()
     }
 
-    /// Lists a folder, watching for macOS's "Beacon would like to access..."
-    /// prompt. The prompt blocks the listing until the user answers and takes
-    /// key focus away, which would normally dismiss the launcher the moment the
-    /// user clicks Allow. A listing that took human time rather than
-    /// milliseconds means that prompt was up, so the focus loss that follows
-    /// is forgiven.
+    /// Says what the rows alone do not: that there are more of them than
+    /// fit, and that file search is still incomplete while the home folder
+    /// is being indexed for the first time.
+    private func updateStatus() {
+        var notes: [String] = []
+        if commandQuery == nil, let browseQuery, !browseQuery.namesFolder, fileSearch.isIndexing,
+           searchField.stringValue.trimmingCharacters(in: .whitespaces).count >= 2 {
+            notes.append("Indexing files…")
+        }
+        if results.count > Layout.maxRows {
+            notes.append(results.count >= Layout.browseLimit ? "\(Layout.browseLimit)+ items" : "\(results.count) items")
+        }
+        statusLabel.stringValue = notes.joined(separator: " · ")
+    }
+
+    /// The text the rows were matched against, for highlighting.
+    private var highlightQuery: String {
+        if let commandQuery { return commandQuery.filter }
+        if let browseQuery { return browseQuery.namesFolder ? browseQuery.filter : searchField.stringValue }
+        return ""
+    }
+
+    /// Lists a folder. A folder that is slow to read comes back empty at
+    /// first and fills in through `listingArrived`.
+    ///
+    /// The slowest case of all is macOS's "Beacon would like to access..."
+    /// prompt, which holds the listing until the user answers and takes
+    /// keyboard focus away, which would normally dismiss the launcher the
+    /// moment the user clicks Allow. Losing focus while a listing is still
+    /// outstanding is therefore forgiven (see `windowDidResignKey`), and
+    /// focus is taken back here once the listing is in.
     private func listEntries(_ query: BrowseQuery, limit: Int) -> [AppItem] {
-        let started = ProcessInfo.processInfo.systemUptime
-        let entries = browser.entries(for: query, limit: limit)
-        let finished = ProcessInfo.processInfo.systemUptime
-        if finished - started > 0.3 { keepOpenUntil = finished + 1 }
-        return entries
+        browser.entries(for: query, limit: limit)
+    }
+
+    private func listingArrived() {
+        guard panel.isVisible else { return }
+        if refocusWhenListed {
+            refocusWhenListed = false
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(searchField)
+            moveCaretToEnd()
+        }
+        updateResults()
+    }
+
+    /// File-search matches have arrived. They go under the rows already
+    /// showing, so nothing the user is looking at moves, and only if the field
+    /// still holds the text they were searched for.
+    private func addSearchResults(_ items: [AppItem], for text: String) {
+        guard panel.isVisible, commandQuery == nil, let browseQuery, !browseQuery.namesFolder,
+              searchField.stringValue.trimmingCharacters(in: .whitespaces) == text else { return }
+        let showing = Set(results.map(\.bundlePath))
+        let additions = items.filter { !showing.contains($0.bundlePath) }
+        guard !additions.isEmpty else { return }
+
+        let selected = tableView.selectedRow
+        results += additions
+        tableView.reloadData()
+        tableView.selectRowIndexes(IndexSet(integer: max(selected, 0)), byExtendingSelection: false)
+        updateHintText()
+        updateStatus()
+        resizeToFitResults()
+        // Matches that landed below the last visible row: show that the list scrolls.
+        if results.count > Layout.maxRows { scrollView.flashScrollers() }
+    }
+
+    /// The folder whose contents the current query lists, without a trailing
+    /// slash; nil when the rows are not a folder listing.
+    private var listedFolder: String? {
+        guard let path = browseQuery?.directoryPath else { return nil }
+        return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    /// True for rows that are not in the listed folder (recent items, file
+    /// search matches), which therefore need to say where they are.
+    private func isElsewhere(_ item: AppItem) -> Bool {
+        (item.bundlePath as NSString).deletingLastPathComponent != listedFolder
     }
 
     private func resizeToFitResults() {
@@ -209,15 +423,18 @@ final class LauncherPanelController: NSObject {
         let rowsHeight = CGFloat(min(results.count, Layout.maxRows)) * Layout.rowHeight
         listHeight.constant = rowsHeight
         separator.isHidden = results.isEmpty
+        hintLabel.isHidden = !hintVisible
+        hintSeparator.isHidden = !hintVisible
         let height = Layout.searchAreaHeight
             + (results.isEmpty ? 0 : 1 + rowsHeight + Layout.listPadding * 2)
-        let width = panel.frame.width > 0 ? min(Layout.width, panel.screen?.visibleFrame.width ?? Layout.width) : Layout.width
-        panel.setFrame(NSRect(x: anchor.x, y: anchor.y - height, width: width, height: height), display: true)
+            + (hintVisible ? Layout.hintHeight : 0)
+        panel.setFrame(NSRect(x: anchor.x, y: anchor.y - height, width: anchorWidth, height: height), display: true)
         panel.invalidateShadow()   // the shadow follows the rounded, resized shape
     }
 
     private func moveSelection(by delta: Int) {
         guard !results.isEmpty else { return }
+        selectionMovedByUser = true
         let row = max(0, min(results.count - 1, tableView.selectedRow + delta))
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         tableView.scrollRowToVisible(row)
@@ -229,6 +446,32 @@ final class LauncherPanelController: NSObject {
         let item = results[row]
         let url = URL(fileURLWithPath: item.bundlePath, isDirectory: item.kind != .file)
         switch item.kind {
+        case .calculation:
+            if let calculation {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(calculation.text, forType: .string)
+            }
+            hide()
+        case .command:
+            guard let target = commands.target(for: item) else { return }
+            guard target.keepsOpen else {
+                hide()
+                target.perform()
+                return
+            }
+            // Stay open: quitting or closing several things in a row is the
+            // point. Apps leaving the quit list is driven by macOS saying
+            // they have exited (`applicationsChanged`); nothing announces a
+            // window closing, so that list is rebuilt after a short pause.
+            target.perform()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.panel.isVisible, let verb = self.commandQuery?.verb,
+                          !verb.listsApplications else { return }
+                    self.commands.invalidate()
+                    self.updateResults()
+                }
+            }
         case .folder:
             enterOrComplete(row: row)
         case .app:
@@ -244,10 +487,26 @@ final class LauncherPanelController: NSObject {
         }
     }
 
+    /// An app has exited: if the rows are running apps, list them afresh.
+    @objc private func applicationsChanged() {
+        guard panel.isVisible, commandQuery?.verb.listsApplications == true else { return }
+        commands.invalidate()
+        updateResults()
+    }
+
+    /// The row's item if it is something on disk (not a command or a sum).
+    private func diskItem(_ row: Int) -> AppItem? {
+        guard results.indices.contains(row) else { return nil }
+        switch results[row].kind {
+        case .app, .file, .folder: return results[row]
+        case .command, .calculation: return nil
+        }
+    }
+
     /// Command-Return on a row: show it in Finder instead of opening it.
     private func revealInFinder(row: Int) {
-        guard results.indices.contains(row) else { return }
-        let url = URL(fileURLWithPath: results[row].bundlePath)
+        guard let item = diskItem(row) else { return }
+        let url = URL(fileURLWithPath: item.bundlePath)
         hide()
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
@@ -260,21 +519,60 @@ final class LauncherPanelController: NSObject {
 
     /// Shift-Command-C: put the item's full path on the clipboard.
     private func copyPath(row: Int) {
-        guard results.indices.contains(row) else { return }
+        guard let item = diskItem(row) else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(results[row].bundlePath, forType: .string)
+        pasteboard.setString(item.bundlePath, forType: .string)
         hide()
     }
 
-    /// Command-T: open a Terminal window in the folder, or in the folder that
-    /// contains the file or app.
+    /// Option-Command-C: put the file itself on the clipboard, as Finder's
+    /// Copy does, ready to paste into a folder, a mail or a chat.
+    private func copyFile(row: Int) {
+        guard let item = diskItem(row) else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects([NSURL(fileURLWithPath: item.bundlePath)])
+        hide()
+    }
+
+    /// Moves a file or folder to the Trash (from where it can be put back)
+    /// and stays open on the same folder.
+    private func moveToTrash(row: Int) {
+        guard let item = diskItem(row), item.kind != .app else { return }
+        do {
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: item.bundlePath), resultingItemURL: nil)
+        } catch {
+            NSSound.beep()
+            NSLog("Beacon: could not move %@ to the Trash: %@", item.bundlePath, error.localizedDescription)
+            return
+        }
+        closePreview()
+        browser.invalidate()
+        updateResults()
+        if !results.isEmpty {
+            tableView.selectRowIndexes(IndexSet(integer: min(row, results.count - 1)), byExtendingSelection: false)
+        }
+    }
+
+    /// Command-Delete normally clears the search field, so it only trashes
+    /// when that cannot be what was meant: while browsing a folder, with
+    /// either nothing typed after the slash or a row picked with the arrows.
+    private func trashFromKeyboard(row: Int) -> Bool {
+        guard let browseQuery, browseQuery.namesFolder,
+              browseQuery.filter.isEmpty || selectionMovedByUser,
+              let item = diskItem(row), item.kind != .app else { return false }
+        moveToTrash(row: row)
+        return true
+    }
+
+    /// Command-T: open the folder, or the folder that contains the file or
+    /// app, in the terminal app chosen in Settings.
     private func openInTerminal(row: Int) {
-        guard results.indices.contains(row) else { return }
-        let item = results[row]
+        guard let item = diskItem(row) else { return }
         let folder = item.kind == .folder ? item.bundlePath : (item.bundlePath as NSString).deletingLastPathComponent
         hide()
-        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
+        guard let terminal = Preferences.terminal else { return }
         NSWorkspace.shared.open(
             [URL(fileURLWithPath: folder, isDirectory: true)],
             withApplicationAt: terminal,
@@ -309,11 +607,24 @@ final class LauncherPanelController: NSObject {
             menuItem.target = self
             menu.addItem(menuItem)
         }
-        add(item.kind == .folder ? "Enter Folder" : "Open", #selector(menuOpen), key: "\r")
+        let openTitle = switch item.kind {
+        case .command: commands.target(for: item)?.actionTitle ?? "Run"
+        case .calculation: "Copy Result"
+        case .folder: "Enter Folder"
+        case .app, .file: "Open"
+        }
+        add(openTitle, #selector(menuOpen), key: "\r")
+        guard diskItem(row) != nil else { return }
         add("Reveal in Finder", #selector(menuReveal), key: "\r", modifiers: .command)
         add("Quick Look", #selector(menuQuickLook), key: "y", modifiers: .command)
         add("Copy Path", #selector(menuCopyPath), key: "c", modifiers: [.command, .shift])
-        add("Open in Terminal", #selector(menuOpenInTerminal), key: "t", modifiers: .command)
+        add("Copy File", #selector(menuCopyFile), key: "c", modifiers: [.command, .option])
+        add("Open in \(Preferences.terminalName)", #selector(menuOpenInTerminal), key: "t", modifiers: .command)
+
+        if item.kind != .app {
+            menu.addItem(.separator())
+            add("Move to Trash", #selector(menuTrash), key: "\u{8}", modifiers: .command)
+        }
 
         guard item.kind == .file else { return }
         let applications = NSWorkspace.shared.urlsForApplications(toOpen: URL(fileURLWithPath: item.bundlePath))
@@ -347,6 +658,8 @@ final class LauncherPanelController: NSObject {
     @objc private func menuOpen() { activate(row: menuRow) }
     @objc private func menuReveal() { revealInFinder(row: menuRow) }
     @objc private func menuCopyPath() { copyPath(row: menuRow) }
+    @objc private func menuCopyFile() { copyFile(row: menuRow) }
+    @objc private func menuTrash() { moveToTrash(row: menuRow) }
     @objc private func menuOpenInTerminal() { openInTerminal(row: menuRow) }
 
     @objc private func menuQuickLook() {
@@ -412,9 +725,13 @@ final class LauncherPanelController: NSObject {
     /// shell completion. A folder gets a trailing slash, which lists it.
     @discardableResult
     private func enterOrComplete(row: Int) -> Bool {
-        guard let browseQuery, results.indices.contains(row), results[row].kind != .app else { return false }
-        let item = results[row]
-        setQuery(browseQuery.typedDirectory + item.name + (item.kind == .folder ? "/" : ""))
+        guard let browseQuery, let item = diskItem(row), item.kind != .app else { return false }
+        // An entry of the listed folder extends what was typed. A search match
+        // from somewhere else replaces it with that item's own path.
+        let path = isElsewhere(item)
+            ? (item.bundlePath as NSString).abbreviatingWithTildeInPath
+            : browseQuery.typedDirectory + item.name
+        setQuery(path + (item.kind == .folder ? "/" : ""))
         return true
     }
 
@@ -432,11 +749,116 @@ final class LauncherPanelController: NSObject {
         return range.length == 0 && range.location == (searchField.stringValue as NSString).length
     }
 
+    // MARK: Shortcut hints
+
+    /// (Re)starts the idle countdown to the hint line. Every key press calls
+    /// this, so someone who knows the keys and keeps typing never sees it.
+    /// Once shown it stays, following the selection, until the launcher closes.
+    private func scheduleHint() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showHint), object: nil)
+        guard Preferences.showHints, !hintVisible else { return }
+        perform(#selector(showHint), with: nil, afterDelay: Layout.hintDelay)
+    }
+
+    @objc private func showHint() {
+        guard panel.isVisible, Preferences.showHints, !hintVisible else { return }
+        hintVisible = true
+        updateHintText()
+        resizeToFitResults()
+    }
+
+    /// The Settings checkbox changed.
+    func hintsPreferenceChanged() {
+        if !Preferences.showHints, hintVisible {
+            hintVisible = false
+            resizeToFitResults()
+        }
+    }
+
+    /// The few keys that apply to whatever is selected right now.
+    private func updateHintText() {
+        guard hintVisible else { return }
+        let hints: [String]
+        if results.indices.contains(tableView.selectedRow) {
+            switch results[tableView.selectedRow].kind {
+            case .app:
+                hints = ["↩ Open", "⌘↩ Reveal in Finder", "⇧⌘C Copy Path", "⌘O Actions"]
+            case .folder:
+                hints = ["↩ or ⇥ Enter", "← Up", "Space Preview", "⌘T \(Preferences.terminalName)", "⌘⌫ Trash", "⌘O Actions"]
+            case .file:
+                hints = ["↩ Open", "Space Preview", "⌘↩ Reveal", "⇧⌘C Copy Path", "⌥⌘C Copy File", "⌘O Actions"]
+            case .calculation:
+                hints = ["↩ Copy Result", "+ - * / % ^ ( )", "0x… and 0b… numbers", "sizes such as 4gb"]
+            case .command:
+                let target = commands.target(for: results[tableView.selectedRow])
+                hints = target?.keepsOpen == false
+                    ? ["↩ \(target?.actionTitle ?? "Run")", "⎋ Cancel"]
+                    : ["↩ \(target?.actionTitle ?? "Run")", "the list stays open for the next one", "⎋ Done"]
+            }
+        } else {
+            hints = ["Type to find apps and files", "/ or ~ to browse folders", "quit or close to list what is open"]
+        }
+        hintLabel.stringValue = hints.joined(separator: "     ")
+    }
+
+    /// Hovering the keyboard icon shows every shortcut in a small sheet under
+    /// it. The sheet is a child window that ignores the mouse and never takes
+    /// keyboard focus, so it cannot dismiss the launcher.
+    private func showShortcutSheet() {
+        if shortcutSheet == nil { shortcutSheet = makeShortcutSheet() }
+        guard let sheet = shortcutSheet, panel.isVisible else { return }
+        let size = sheet.frame.size
+        sheet.setFrameOrigin(NSPoint(
+            x: panel.frame.maxX - size.width - 12,
+            y: panel.frame.maxY - Layout.searchAreaHeight + 6 - size.height
+        ))
+        if sheet.parent == nil { panel.addChildWindow(sheet, ordered: .above) }
+        sheet.orderFront(nil)
+    }
+
+    private func hideShortcutSheet() {
+        guard let sheet = shortcutSheet, sheet.isVisible else { return }
+        panel.removeChildWindow(sheet)
+        sheet.orderOut(nil)
+    }
+
+    private func makeShortcutSheet() -> NSPanel {
+        let grid = KeyBindings.grid(fontSize: 12, keyColor: colors.text, actionColor: colors.secondaryText)
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        let box = NSBox()
+        box.boxType = .custom
+        box.cornerRadius = 10
+        box.borderWidth = 1
+        box.borderColor = colors.separator
+        box.fillColor = colors.background ?? .windowBackgroundColor
+        box.contentViewMargins = .zero
+        box.addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: box.topAnchor, constant: 12),
+            grid.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -12),
+            grid.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
+            grid.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
+        ])
+
+        let sheet = NSPanel(
+            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true
+        )
+        sheet.isOpaque = false
+        sheet.backgroundColor = .clear
+        sheet.hasShadow = true
+        sheet.ignoresMouseEvents = true
+        sheet.appearance = panel.appearance
+        sheet.contentView = box
+        sheet.setContentSize(box.fittingSize)
+        return sheet
+    }
+
     // MARK: Shortcuts
 
     /// Terminal-style editing keys and Command-Return. Called for every key
     /// press before the search field sees it; returns true if it was handled.
     private func handleShortcut(_ event: NSEvent) -> Bool {
+        scheduleHint()
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let character = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let row = tableView.selectedRow
@@ -444,6 +866,14 @@ final class LauncherPanelController: NSObject {
         if modifiers == .command {
             if event.keyCode == 36 {   // Return
                 revealInFinder(row: row)
+                return true
+            }
+            if event.keyCode == 51 {   // Delete
+                return trashFromKeyboard(row: row)
+            }
+            // Command-1 to Command-8: open the row carrying that number.
+            if let digit = Int(character), (1...Layout.maxRows).contains(digit) {
+                activate(row: firstVisibleRow + digit - 1)
                 return true
             }
             switch character {
@@ -456,6 +886,10 @@ final class LauncherPanelController: NSObject {
         }
         if modifiers == [.command, .shift], character == "c" {
             copyPath(row: row)
+            return true
+        }
+        if modifiers == [.command, .option], event.keyCode == 8 {   // C
+            copyFile(row: row)
             return true
         }
         // Space previews, but only where it cannot be part of what is being
@@ -499,10 +933,37 @@ final class LauncherPanelController: NSObject {
         }
     }
 
+    /// The first row on screen; the Command-number badges count from it.
+    private var firstVisibleRow: Int {
+        max(0, tableView.rows(in: tableView.visibleRect).location)
+    }
+
+    private func badge(forRow row: Int) -> String {
+        let position = row - firstVisibleRow
+        return (0..<Layout.maxRows).contains(position) ? "⌘\(position + 1)" : ""
+    }
+
+    /// The list moved: renumber the rows on screen.
+    @objc private func listScrolled() {
+        tableView.enumerateAvailableRowViews { rowView, row in
+            (rowView.view(atColumn: 0) as? ResultCellView)?.badgeLabel.stringValue = badge(forRow: row)
+        }
+    }
+
+    /// Whether `path` belongs to a row on screen or within a screenful of
+    /// it. Icons for rows that have scrolled far away are not worth loading.
+    private func isNearVisible(_ path: String) -> Bool {
+        let visible = tableView.rows(in: tableView.visibleRect)
+        guard visible.length > 0 else { return true }   // not laid out yet
+        let lower = max(0, visible.location - Layout.maxRows)
+        let upper = min(results.count, NSMaxRange(visible) + Layout.maxRows)
+        return lower < upper && results[lower..<upper].contains { $0.bundlePath == path }
+    }
+
     // MARK: View construction
 
     private func buildViews() {
-        let background = NSVisualEffectView()
+        let background = backgroundView
         // Nearly opaque, and follows light/dark appearance. More see-through
         // materials let a dark window behind the panel drag text contrast down.
         background.material = .windowBackground
@@ -515,13 +976,16 @@ final class LauncherPanelController: NSObject {
         panel.contentView = background
         panel.delegate = self
 
-        let glass = NSImageView()
+        themeBackground.wantsLayer = true
+        themeBackground.frame = background.bounds
+        themeBackground.autoresizingMask = [.width, .height]
+        background.addSubview(themeBackground)
+
+        let glass = searchIcon
         glass.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
         glass.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 20, weight: .regular)
-        glass.contentTintColor = .secondaryLabelColor
 
         searchField.font = .systemFont(ofSize: 24, weight: .light)
-        searchField.placeholderString = "Search Beacon"
         searchField.isBordered = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
@@ -530,7 +994,9 @@ final class LauncherPanelController: NSObject {
         searchField.cell?.wraps = false
         searchField.delegate = self
 
-        separator.boxType = .separator
+        // A plain filled line rather than the system separator, so themes can colour it.
+        separator.boxType = .custom
+        separator.borderWidth = 0
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("app"))
         column.resizingMask = .autoresizingMask
@@ -555,11 +1021,36 @@ final class LauncherPanelController: NSObject {
         scrollView.documentView = tableView
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = false
+        // A thin scroller that shows itself only while the list moves (and
+        // when matches arrive below the last row), whatever the system-wide
+        // scroll bar setting is.
+        scrollView.hasVerticalScroller = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.autohidesScrollers = true
         scrollView.verticalScrollElasticity = .none
+        // Rows can be dragged out into other apps, like files from Finder.
+        tableView.setDraggingSourceOperationMask([.copy, .link, .generic], forLocal: false)
+
+        // Names the self-test finds these two labels by.
+        statusLabel.identifier = NSUserInterfaceItemIdentifier("status")
+        hintLabel.identifier = NSUserInterfaceItemIdentifier("hint")
+        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         scrollView.automaticallyAdjustsContentInsets = false
 
-        for view in [glass, searchField, separator, scrollView] as [NSView] {
+        shortcutsIcon.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "Keyboard shortcuts")
+        shortcutsIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+        shortcutsIcon.onHover = { [weak self] inside in
+            if inside { self?.showShortcutSheet() } else { self?.hideShortcutSheet() }
+        }
+
+        hintLabel.font = .systemFont(ofSize: 11)
+        hintLabel.lineBreakMode = .byTruncatingTail
+        hintSeparator.boxType = .custom
+        hintSeparator.borderWidth = 0
+
+        for view in [glass, searchField, statusLabel, shortcutsIcon, separator, scrollView, hintSeparator, hintLabel] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             background.addSubview(view)
         }
@@ -570,8 +1061,23 @@ final class LauncherPanelController: NSObject {
             glass.widthAnchor.constraint(equalToConstant: 24),
 
             searchField.leadingAnchor.constraint(equalTo: glass.trailingAnchor, constant: 10),
-            searchField.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -20),
+            searchField.trailingAnchor.constraint(equalTo: statusLabel.leadingAnchor, constant: -8),
+            statusLabel.trailingAnchor.constraint(equalTo: shortcutsIcon.leadingAnchor, constant: -10),
+            statusLabel.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
             searchField.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
+
+            shortcutsIcon.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -18),
+            shortcutsIcon.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
+            shortcutsIcon.widthAnchor.constraint(equalToConstant: 26),
+            shortcutsIcon.heightAnchor.constraint(equalToConstant: 26),
+
+            hintSeparator.bottomAnchor.constraint(equalTo: background.bottomAnchor, constant: -Layout.hintHeight),
+            hintSeparator.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            hintSeparator.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+            hintSeparator.heightAnchor.constraint(equalToConstant: 1),
+            hintLabel.centerYAnchor.constraint(equalTo: background.bottomAnchor, constant: -Layout.hintHeight / 2),
+            hintLabel.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 20),
+            hintLabel.trailingAnchor.constraint(lessThanOrEqualTo: background.trailingAnchor, constant: -20),
 
             separator.topAnchor.constraint(equalTo: background.topAnchor, constant: Layout.searchAreaHeight),
             separator.leadingAnchor.constraint(equalTo: background.leadingAnchor),
@@ -636,11 +1142,8 @@ extension LauncherPanelController: NSWindowDelegate {
             panel.makeKey()
             return
         }
-        if ProcessInfo.processInfo.systemUptime < keepOpenUntil, !isHiding {
-            keepOpenUntil = 0
-            panel.makeKeyAndOrderFront(nil)
-            panel.makeFirstResponder(searchField)
-            moveCaretToEnd()
+        if browser.isLoading, !isHiding {
+            refocusWhenListed = true
             return
         }
         hide()
@@ -673,6 +1176,7 @@ extension LauncherPanelController: NSMenuDelegate {
 extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
     func tableViewSelectionDidChange(_ notification: Notification) {
         refreshPreview()
+        updateHintText()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
@@ -685,35 +1189,89 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
         let cell = tableView.makeView(withIdentifier: ResultCellView.reuseID, owner: nil) as? ResultCellView
             ?? ResultCellView()
         let item = results[row]
-        if item.kind == .app {
-            cell.titleLabel.stringValue = item.name
-            cell.subtitleLabel.stringValue = (item.bundlePath as NSString).abbreviatingWithTildeInPath
-            cell.tint = .labelColor
-        } else {
-            let detail = FileDetail(path: item.bundlePath)
-            cell.titleLabel.stringValue = item.kind == .folder ? item.name + "/" : item.name
-            // A recent file can be anywhere, so say where; inside a folder
-            // listing the location is already in the search field.
-            cell.subtitleLabel.stringValue = showingRecents
-                ? (item.bundlePath as NSString).abbreviatingWithTildeInPath
+        var title = item.name
+        let subtitle: String
+        var nameColor = colors.text
+        switch item.kind {
+        case .command:
+            subtitle = commands.target(for: item)?.subtitle ?? ""
+        case .calculation:
+            subtitle = (calculation?.detail ?? "") + "  —  Return copies it"
+        case .app:
+            subtitle = (item.bundlePath as NSString).abbreviatingWithTildeInPath
+        case .file, .folder:
+            let detail = FileDetail(path: item.bundlePath, stat: browser.stat(forPath: item.bundlePath))
+            if item.kind == .folder { title += "/" }
+            // A recent file or a search match can be anywhere, so say where;
+            // inside a folder listing the location is already in the search field.
+            subtitle = isElsewhere(item)
+                ? ((item.bundlePath as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
                 : detail.summary
-            cell.tint = FileColor.color(for: detail.category)
+            nameColor = colors.color(for: detail.category)
         }
-        cell.iconView.image = icons.cachedIcon(forPath: item.bundlePath)
-        if cell.iconView.image == nil { icons.load(path: item.bundlePath) }
+        let query = highlightQuery
+        cell.configure(
+            title: title,
+            // Worked out here, for the handful of rows on screen, so that
+            // showing why a row matched adds nothing to the search itself.
+            highlights: query.isEmpty || item.kind == .calculation ? [] : highlighter.matchedRanges(query, in: item.name),
+            subtitle: subtitle, badge: badge(forRow: row), name: nameColor, theme: colors
+        )
+        // A stand-in of the right general kind until the real icon is read,
+        // so rows never show an empty square.
+        if let icon = icons.cachedIcon(forPath: item.bundlePath) {
+            cell.iconView.image = icon
+        } else {
+            cell.iconView.image = icons.placeholder(for: item.kind)
+            icons.load(path: item.bundlePath)
+        }
         return cell
     }
 
+    /// Lets a row be dragged out of the launcher as the file it stands for.
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard let item = diskItem(row) else { return nil }
+        return NSURL(fileURLWithPath: item.bundlePath)
+    }
+
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        tableView.makeView(withIdentifier: KeyRowView.reuseID, owner: nil) as? KeyRowView ?? KeyRowView()
+        let rowView = tableView.makeView(withIdentifier: KeyRowView.reuseID, owner: nil) as? KeyRowView ?? KeyRowView()
+        rowView.selectionColor = colors.selection
+        return rowView
     }
 }
 
-/// Draws a rounded accent-colour selection. The table is never first responder
-/// (the search field is), so AppKit would otherwise draw the grey "inactive"
-/// highlight; reporting `isEmphasized` also turns the selected row's text white.
+/// An image that reports the mouse entering and leaving it. `.activeAlways`
+/// matters: Beacon is never the active app, and the default tracking options
+/// only fire for the active one.
+final class HoverImageView: NSImageView {
+    var onHover: ((Bool) -> Void)?
+    private var hoverArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(
+            rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHover?(true) }
+    override func mouseExited(with event: NSEvent) { onHover?(false) }
+}
+
+/// Draws a rounded selection in the theme's colour. The table is never first
+/// responder (the search field is), so AppKit would otherwise draw the grey
+/// "inactive" highlight; reporting `isEmphasized` also tells the cell it is on
+/// the highlighted row.
 private final class KeyRowView: NSTableRowView {
     static let reuseID = NSUserInterfaceItemIdentifier("row")
+
+    var selectionColor: NSColor = .selectedContentBackgroundColor {
+        didSet { needsDisplay = true }
+    }
 
     init() {
         super.init(frame: .zero)
@@ -729,7 +1287,7 @@ private final class KeyRowView: NSTableRowView {
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
-        NSColor.selectedContentBackgroundColor.setFill()
+        selectionColor.setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: 1), xRadius: 8, yRadius: 8).fill()
     }
 }
@@ -740,26 +1298,62 @@ private final class ResultCellView: NSTableCellView {
     let iconView = NSImageView()
     let titleLabel = NSTextField(labelWithString: "")
     let subtitleLabel = NSTextField(labelWithString: "")
+    /// "⌘3": the shortcut that opens this row.
+    let badgeLabel = NSTextField(labelWithString: "")
 
-    /// The name's colour (by file type). On the highlighted row the name is
-    /// always white, or a blue folder name would vanish into the blue selection.
-    var tint: NSColor = .labelColor {
-        didSet { applyTint() }
+    private var title = ""
+    private var highlights: [NSRange] = []
+    private var nameColor: NSColor = .labelColor
+    private var secondaryColor: NSColor = .secondaryLabelColor
+    private var selectedColor: NSColor = .alternateSelectedControlTextColor
+
+    private static let titleFont = NSFont.systemFont(ofSize: 15, weight: .medium)
+    private static let matchFont = NSFont.systemFont(ofSize: 15, weight: .heavy)
+    private static let titleStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return style
+    }()
+
+    /// `name` is the name's colour (by file type). On the highlighted row
+    /// every line switches to the theme's selection text colour instead, or a
+    /// blue folder name would vanish into a blue highlight. `highlights` are
+    /// the parts of the title the query matched; they are drawn heavier.
+    func configure(
+        title: String, highlights: [NSRange], subtitle: String, badge: String, name: NSColor, theme: ThemeColors
+    ) {
+        self.title = title
+        self.highlights = highlights
+        subtitleLabel.stringValue = subtitle
+        badgeLabel.stringValue = badge
+        nameColor = name
+        secondaryColor = theme.secondaryText
+        selectedColor = theme.selectionText
+        applyColors()
     }
 
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { applyTint() }
+        didSet { applyColors() }
     }
 
-    private func applyTint() {
-        titleLabel.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : tint
+    private func applyColors() {
+        let highlighted = backgroundStyle == .emphasized
+        let text = NSMutableAttributedString(string: title, attributes: [
+            .font: Self.titleFont,
+            .foregroundColor: highlighted ? selectedColor : nameColor,
+            .paragraphStyle: Self.titleStyle,
+        ])
+        for range in highlights where NSMaxRange(range) <= text.length {
+            text.addAttribute(.font, value: Self.matchFont, range: range)
+        }
+        titleLabel.attributedStringValue = text
+        subtitleLabel.textColor = highlighted ? selectedColor.withAlphaComponent(0.75) : secondaryColor
+        badgeLabel.textColor = (highlighted ? selectedColor : secondaryColor).withAlphaComponent(0.6)
     }
 
     init() {
         super.init(frame: .zero)
         identifier = Self.reuseID
-        // Hooking up the standard outlets makes the row's selection state flow
-        // into the labels, so text turns white on the highlighted row.
         imageView = iconView
         textField = titleLabel
 
@@ -767,14 +1361,16 @@ private final class ResultCellView: NSTableCellView {
         titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
         titleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.font = .systemFont(ofSize: 11)
-        subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingMiddle
+        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
 
-        for view in [iconView, titleLabel, subtitleLabel] as [NSView] {
+        for view in [iconView, titleLabel, subtitleLabel, badgeLabel] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             addSubview(view)
         }
+        badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -782,11 +1378,14 @@ private final class ResultCellView: NSTableCellView {
             iconView.heightAnchor.constraint(equalToConstant: Layout.iconSize),
 
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -18),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeLabel.leadingAnchor, constant: -10),
             titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6),
 
             subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -18),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeLabel.leadingAnchor, constant: -10),
+
+            badgeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
         ])
     }
@@ -795,81 +1394,91 @@ private final class ResultCellView: NSTableCellView {
     required init?(coder: NSCoder) { fatalError("not used") }
 }
 
-// MARK: - Colours
-
-/// Name colours by file type. Each has a dark shade for light mode and a light
-/// shade for dark mode: the stock system colours (systemBlue and friends) are
-/// mid-tones that wash out against the panel's translucent background.
-private enum FileColor {
-    static func color(for category: FileDetail.Category) -> NSColor {
-        switch category {
-        case .folder: folder
-        case .symlink: symlink
-        case .executable: executable
-        case .image: image
-        case .media: media
-        case .archive: archive
-        case .plain: .labelColor
-        }
-    }
-
-    private static let folder = adaptive(light: 0x0B3F91, dark: 0x9CCBFF)
-    private static let symlink = adaptive(light: 0x075E66, dark: 0x8FE3EA)
-    private static let executable = adaptive(light: 0x17602A, dark: 0x98E2A4)
-    private static let image = adaptive(light: 0x6B2A9E, dark: 0xD9B3FF)
-    private static let media = adaptive(light: 0x9A1F63, dark: 0xFFA8D5)
-    private static let archive = adaptive(light: 0x9A3412, dark: 0xFFB38A)
-
-    private static func adaptive(light: Int, dark: Int) -> NSColor {
-        func rgb(_ hex: Int) -> NSColor {
-            NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
-                    blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
-        }
-        return NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? rgb(dark) : rgb(light)
-        }
-    }
-}
-
 // MARK: - Icons
 
-/// Loads app icons off the main thread and keeps a small cache.
-/// `NSWorkspace.icon(forFile:)` can take several milliseconds for an app whose
-/// icon has not been read yet; doing that inline for eight rows would blow the
-/// keystroke budget, so rows appear at once and icons fill in a moment later.
+/// Loads icons off the main thread and keeps a small cache.
+/// `NSWorkspace.icon(forFile:)` can take several milliseconds for an item
+/// whose icon has not been read yet; doing that inline for eight rows would
+/// blow the keystroke budget, so rows appear at once and icons fill in a
+/// moment later.
+///
+/// Requests are served newest first, two at a time, and a request whose row
+/// has scrolled out of sight by the time its turn comes is dropped. Flicking
+/// through a long folder therefore loads the icons where the list stops, not
+/// every icon it passed on the way.
 @MainActor
 private final class IconLoader {
     /// Called on the main actor when a requested icon is ready.
     var onLoad: ((String, NSImage) -> Void)?
+    /// Asked just before a load starts: is this path still worth loading?
+    var isWanted: ((String) -> Bool)?
 
     private let cache = NSCache<NSString, NSImage>()
-    private var loading = Set<String>()
-    private let queue = DispatchQueue(label: "beacon.icons", qos: .userInitiated)
+    private var requested = Set<String>()
+    /// Waiting requests; the last one is the most recent.
+    private var waiting: [String] = []
+    private var running = 0
+    private static let maxRunning = 2
 
     init() {
-        cache.countLimit = 128   // plenty for what is visible; bounds memory
+        cache.countLimit = 256   // plenty for what is visible; bounds memory
     }
 
     func cachedIcon(forPath path: String) -> NSImage? {
         cache.object(forKey: path as NSString)
     }
 
+    /// The generic icon for a kind of item, shown until its own icon is read.
+    func placeholder(for kind: AppItem.Kind) -> NSImage {
+        switch kind {
+        case .folder: Self.folderIcon
+        case .file: Self.fileIcon
+        case .app, .command, .calculation: Self.appIcon
+        }
+    }
+
+    private static let folderIcon = generic(.folder)
+    private static let fileIcon = generic(.data)
+    private static let appIcon = generic(.application)
+
+    private static func generic(_ type: UTType) -> NSImage {
+        let image = NSWorkspace.shared.icon(for: type)
+        image.size = NSSize(width: Layout.iconSize, height: Layout.iconSize)
+        return image
+    }
+
     func load(path: String) {
-        guard loading.insert(path).inserted else { return }
-        queue.async {
-            let image = NSWorkspace.shared.icon(forFile: path)
-            image.size = NSSize(width: Layout.iconSize, height: Layout.iconSize)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self.loading.remove(path)
-                    self.cache.setObject(image, forKey: path as NSString)
-                    self.onLoad?(path, image)
+        guard requested.insert(path).inserted else { return }
+        waiting.append(path)
+        startNext()
+    }
+
+    private func startNext() {
+        while running < Self.maxRunning, let path = waiting.popLast() {
+            guard isWanted?(path) ?? true else {
+                requested.remove(path)   // asked for again if the row comes back
+                continue
+            }
+            running += 1
+            DispatchQueue.global(qos: .userInitiated).async {
+                let image = NSWorkspace.shared.icon(forFile: path)
+                image.size = NSSize(width: Layout.iconSize, height: Layout.iconSize)
+                let loaded = image
+                RunLoop.main.perform(inModes: [.common]) {
+                    MainActor.assumeIsolated {
+                        self.running -= 1
+                        self.requested.remove(path)
+                        self.cache.setObject(loaded, forKey: path as NSString)
+                        self.onLoad?(path, loaded)
+                        self.startNext()
+                    }
                 }
             }
         }
     }
 
-    func removeAll() {
-        cache.removeAllObjects()
+    /// Forget the icons of these paths; they are read again when next shown.
+    func remove(paths: [String]) {
+        for path in paths { cache.removeObject(forKey: path as NSString) }
     }
 }

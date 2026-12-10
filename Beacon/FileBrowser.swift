@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// A query read as a place on disk: the folder to list and the text to filter
 /// its contents by. Like a shell that starts in the home folder, anything not
@@ -48,19 +48,52 @@ struct BrowseQuery: Equatable {
     }
 }
 
+/// What `lstat` says about one entry, kept from the folder listing so the
+/// rows on screen do not have to ask the disk a second time.
+struct FileStat: Sendable {
+    let mode: mode_t
+    let size: Int64
+    /// Seconds since 1970.
+    let modified: Int
+}
+
 /// Lists one folder at a time for the launcher's browse mode. The listing is
 /// read once per folder and kept while the user types a filter, so only the
 /// first keystroke in a folder touches the disk.
+///
+/// The disk is read on a background thread. A normal folder answers within a
+/// few milliseconds and its entries are returned straight away; a huge folder
+/// or a network volume that has gone away would otherwise freeze typing, so
+/// after a short wait the launcher gets an empty list and `onListingReady` is
+/// called when the real one arrives.
 @MainActor
 final class FileBrowser {
+    /// A listing that was too slow to return directly has arrived; ask again.
+    var onListingReady: (() -> Void)?
+
     private var listedKey: String?
+    private var pendingKey: String?
     private var listing = ContiguousArray<AppItem>()
+    private var stats: [String: FileStat] = [:]
     private var matcher = FuzzyMatcher()
+
+    /// How long the main thread waits for a listing before carrying on without it.
+    private static let patience: DispatchTimeInterval = .milliseconds(50)
+
+    /// True while a slow folder is still being read.
+    var isLoading: Bool { pendingKey != nil }
 
     /// Forget the cached folder, so the next query reads it fresh.
     func invalidate() {
         listedKey = nil
+        pendingKey = nil
         listing.removeAll()
+        stats.removeAll()
+    }
+
+    /// What the listing learned about `path`, if it is in the listed folder.
+    func stat(forPath path: String) -> FileStat? {
+        stats[path]
     }
 
     /// Entries of the query's folder: everything, most recently modified first,
@@ -71,52 +104,112 @@ final class FileBrowser {
         let showHidden = query.filter.hasPrefix(".")
         let key = query.directoryPath + (showHidden ? "\u{0}hidden" : "")
         if key != listedKey {
-            listing = Self.list(query.directoryPath, includingHidden: showHidden)
-            listedKey = key
+            if key == pendingKey { return [] }   // already being read
+            let box = ListingBox()
+            let done = DispatchSemaphore(value: 0)
+            let directory = query.directoryPath
+            pendingKey = key
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.set(Self.list(directory, includingHidden: showHidden))
+                done.signal()
+                RunLoop.main.perform(inModes: [.common]) {
+                    MainActor.assumeIsolated { self.finish(key, box) }
+                }
+            }
+            guard done.wait(timeout: .now() + Self.patience) == .success, let result = box.value else { return [] }
+            adopt(result, key: key)
         }
         if query.filter.isEmpty { return Array(listing.prefix(limit)) }
         return matcher.search(query.filter, in: listing, limit: limit)
     }
 
-    private static func list(_ directory: String, includingHidden: Bool) -> ContiguousArray<AppItem> {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .contentModificationDateKey]
-        let base = directory.hasSuffix("/") ? String(directory.dropLast()) : directory
+    private func adopt(_ result: Listing, key: String) {
+        listing = result.items
+        stats = result.stats
+        listedKey = key
+        pendingKey = nil
+    }
+
+    /// The background read has finished. Nothing to do if `entries` already
+    /// took the result, or the user has moved on to another folder.
+    private func finish(_ key: String, _ box: ListingBox) {
+        guard pendingKey == key, let result = box.value else { return }
+        adopt(result, key: key)
+        onListingReady?()
+    }
+
+    private struct Listing: Sendable {
+        var items = ContiguousArray<AppItem>()
+        var stats: [String: FileStat] = [:]
+    }
+
+    /// Carries a listing from the background thread to the main one.
+    private final class ListingBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Listing?
+
+        func set(_ listing: Listing) {
+            lock.lock()
+            stored = listing
+            lock.unlock()
+        }
+
+        var value: Listing? {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+    }
+
+    /// Reads the folder with readdir and one `lstat` per entry, which gives
+    /// the kind, size and date in a single call each.
+    nonisolated private static func list(_ directory: String, includingHidden: Bool) -> Listing {
+        let base = directory.count > 1 && directory.hasSuffix("/") ? String(directory.dropLast()) : directory
+        var result = Listing()
         // An unreadable or missing folder simply lists as empty. Browsing into
         // Desktop, Documents or Downloads makes macOS ask for permission once.
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: URL(fileURLWithPath: directory, isDirectory: true),
-            includingPropertiesForKeys: keys,
-            options: includingHidden ? [] : [.skipsHiddenFiles]
-        ) else { return [] }
+        guard let dir = opendir(directory) else { return result }
+        defer { closedir(dir) }
+        let descriptor = dirfd(dir)
 
-        var entries = ContiguousArray<AppItem>()
-        entries.reserveCapacity(urls.count)
-        let keySet = Set(keys)
-        for url in urls {
-            let values = try? url.resourceValues(forKeys: keySet)
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            if name == "." || name == ".." { continue }
+            var info = Darwin.stat()
+            guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            if !includingHidden, name.hasPrefix(".") || info.st_flags & UInt32(UF_HIDDEN) != 0 { continue }
+
+            let path = base == "/" ? "/" + name : base + "/" + name
             // Packages (apps, bundles) look like folders on disk but behave like
-            // files: Return opens them rather than stepping inside.
-            let isFolder = values?.isDirectory == true && values?.isPackage != true
-            let name = url.lastPathComponent
-            entries.append(AppItem(
+            // files: Return opens them rather than stepping inside. Only names
+            // with an extension can be packages, which keeps this check rare.
+            var isFolder = info.st_mode & S_IFMT == S_IFDIR
+            if isFolder, name.contains("."), NSWorkspace.shared.isFilePackage(atPath: path) { isFolder = false }
+
+            let seconds = Int(info.st_mtimespec.tv_sec)
+            result.stats[path] = FileStat(mode: info.st_mode, size: Int64(info.st_size), modified: seconds)
+            result.items.append(AppItem(
                 name: name,
-                bundlePath: base + "/" + name,
-                lastModified: values?.contentModificationDate ?? .distantPast,
+                bundlePath: path,
+                lastModified: Date(timeIntervalSince1970: Double(seconds) + Double(info.st_mtimespec.tv_nsec) / 1e9),
                 kind: isFolder ? .folder : .file
             ))
         }
-        entries.sort {
+        result.items.sort {
             $0.lastModified != $1.lastModified
                 ? $0.lastModified > $1.lastModified
                 : $0.loweredName < $1.loweredName
         }
-        return entries
+        return result
     }
 }
 
 /// What the launcher shows about one file or folder besides its name: when it
 /// was last modified, its size, a symlink's target, and a category that picks
-/// the name's colour. Read with a single `lstat`, and only for rows on screen.
+/// the name's colour. Built only for rows on screen, from the listing's
+/// `FileStat` when there is one and a single `lstat` otherwise.
 struct FileDetail {
     enum Category { case folder, symlink, executable, image, media, archive, plain }
 
@@ -124,15 +217,21 @@ struct FileDetail {
     let summary: String
     let category: Category
 
-    init(path: String) {
-        var info = stat()
-        guard lstat(path, &info) == 0 else {
+    init(path: String, stat known: FileStat? = nil) {
+        var fileStat = known
+        if fileStat == nil {
+            var info = Darwin.stat()
+            if lstat(path, &info) == 0 {
+                fileStat = FileStat(mode: info.st_mode, size: Int64(info.st_size), modified: Int(info.st_mtimespec.tv_sec))
+            }
+        }
+        guard let fileStat else {
             summary = ""
             category = .plain
             return
         }
-        var text = Self.dateString(Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)))
-        switch info.st_mode & S_IFMT {
+        var text = Self.dateString(fileStat.modified)
+        switch fileStat.mode & S_IFMT {
         case S_IFDIR:
             category = .folder
         case S_IFLNK:
@@ -141,7 +240,7 @@ struct FileDetail {
                 text += " → " + target
             }
         default:
-            text += " · " + Self.humanSize(Int64(info.st_size))
+            text += " · " + Self.humanSize(fileStat.size)
             let fileExtension = (path as NSString).pathExtension.lowercased()
             if Self.imageExtensions.contains(fileExtension) {
                 category = .image
@@ -150,7 +249,7 @@ struct FileDetail {
             } else if Self.archiveExtensions.contains(fileExtension) {
                 category = .archive
             } else {
-                category = info.st_mode & 0o111 != 0 ? .executable : .plain
+                category = fileStat.mode & 0o111 != 0 ? .executable : .plain
             }
         }
         summary = text
@@ -179,13 +278,20 @@ struct FileDetail {
         return (value < 10 ? String(format: "%.1f", value) : String(format: "%.0f", value)) + units[unit]
     }
 
-    /// Time of day for this year's files, the year for older ones.
-    private static func dateString(_ date: Date) -> String {
-        let calendar = Calendar.current
-        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: Date())
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = sameYear ? "d MMM HH:mm" : "d MMM yyyy"
-        return formatter.string(from: date)
+    private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    /// Time of day for this year's files, the year for older ones. Done with
+    /// the C calendar functions: a DateFormatter is far too heavy to set up
+    /// for every row that scrolls past.
+    private static func dateString(_ seconds: Int) -> String {
+        var moment = time_t(seconds), now = time(nil)
+        var parts = tm(), today = tm()
+        localtime_r(&moment, &parts)
+        localtime_r(&now, &today)
+        let day = "\(parts.tm_mday) \(months[Int(parts.tm_mon) % 12])"
+        if parts.tm_year != today.tm_year { return "\(day) \(Int(parts.tm_year) + 1900)" }
+        let minute = parts.tm_min < 10 ? "0\(parts.tm_min)" : "\(parts.tm_min)"
+        let hour = parts.tm_hour < 10 ? "0\(parts.tm_hour)" : "\(parts.tm_hour)"
+        return "\(day) \(hour):\(minute)"
     }
 }
