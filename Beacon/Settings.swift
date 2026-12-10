@@ -237,16 +237,30 @@ enum Recents {
     }
 
     /// Entries that have since been deleted or moved are left out.
-    static func items() -> [AppItem] {
+    static func items(apps: ContiguousArray<AppItem> = []) -> [AppItem] {
         (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap { path in
-            guard exists(path) else { return nil }
+            var isDirectory: ObjCBool = false
+            guard exists(path, isDirectory: &isDirectory) else { return nil }
+            if let app = apps.first(where: { $0.bundlePath == path }) { return app }
             let fileName = (path as NSString).lastPathComponent
-            let isApp = fileName.lowercased().hasSuffix(".app")
+            if fileName.lowercased().hasSuffix(".app") {
+                return AppItem(
+                    name: (fileName as NSString).deletingPathExtension,
+                    bundlePath: path,
+                    lastModified: .distantPast,
+                    kind: .app
+                )
+            }
+            var isFolder = isDirectory.boolValue
+            if isFolder, !path.hasPrefix("/Volumes/"), fileName.contains("."),
+               NSWorkspace.shared.isFilePackage(atPath: path) {
+                isFolder = false
+            }
             return AppItem(
-                name: isApp ? (fileName as NSString).deletingPathExtension : fileName,
+                name: fileName,
                 bundlePath: path,
                 lastModified: .distantPast,
-                kind: isApp ? .app : .file
+                kind: isFolder ? .folder : .file
             )
         }
     }
@@ -257,8 +271,10 @@ extension Recents {
     /// can hang for many seconds. For anything under /Volumes, the list of
     /// mounted volumes (which macOS already has in memory) is consulted
     /// instead, and the file itself is not touched.
-    fileprivate static func exists(_ path: String) -> Bool {
-        guard path.hasPrefix("/Volumes/") else { return FileManager.default.fileExists(atPath: path) }
+    fileprivate static func exists(_ path: String, isDirectory: inout ObjCBool) -> Bool {
+        guard path.hasPrefix("/Volumes/") else {
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+        }
         let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
         return mounted.contains { path == $0.path || path.hasPrefix($0.path + "/") }
     }

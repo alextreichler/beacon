@@ -184,7 +184,55 @@ enum SelfTest {
         type("x"); clear()
         check(rows() == ["Calculator"], "a deleted file drops out of recents: \(rows())")
         Recents.clear()
+        Recents.record(root + "/Alpha")
         type("x"); clear()
+        check(rows() == ["Alpha/"], "a recent folder keeps folder kind: \(rows())")
+        Recents.record("/System/Applications/Calculator.app")
+        let localizedApps = ContiguousArray([
+            AppItem(name: "Rechner", bundlePath: "/System/Applications/Calculator.app", lastModified: .distantPast)
+        ])
+        check(Recents.items(apps: localizedApps).first?.name == "Rechner",
+              "recent apps preserve their indexed localized title")
+        Recents.clear()
+        type("x"); clear()
+
+        // --- acronym transitions, diacritics and symlinked folders
+        var testMatcher = FuzzyMatcher()
+        let acronymApps = ContiguousArray([
+            AppItem(name: "PDFKit", bundlePath: "/tmp/PDFKit.app", lastModified: .distantPast)
+        ])
+        check(testMatcher.search("pk", in: acronymApps).first?.name == "PDFKit",
+              "'pk' matches acronym transition in PDFKit")
+        check(testMatcher.search("kit", in: acronymApps).first?.name == "PDFKit",
+              "'kit' matches word start after uppercase acronym in PDFKit")
+        fm.createFile(atPath: root + "/PDFKit.swift", contents: nil)
+        fm.createFile(atPath: root + "/Café.txt", contents: nil)
+        try? fm.createSymbolicLink(atPath: root + "/LinkDir", withDestinationPath: "Alpha")
+        launcher.hide(); launcher.show()
+        type(root + "/pk")
+        check(rows().first == "PDFKit.swift" && highlighted(row: 0) == "PK",
+              "acronym transition highlights 'PK' in PDFKit.swift: \(rows()) '\(highlighted(row: 0))'")
+        clear()
+        type(root + "/kit")
+        check(rows().first == "PDFKit.swift" && highlighted(row: 0) == "Kit",
+              "'kit' matches and highlights 'Kit' in PDFKit.swift: \(rows()) '\(highlighted(row: 0))'")
+        clear()
+        type(root + "/cafe")
+        check(rows().first == "Café.txt" && highlighted(row: 0) == "Café",
+              "'cafe' matches diacritic filename 'Café.txt' and highlights 'Café': \(rows()) '\(highlighted(row: 0))'")
+        clear()
+        type(root + "/LinkDir")
+        check(rows() == ["LinkDir/"] && subtitles().first?.contains("→ Alpha") == true,
+              "symlink to folder lists as folder while still showing its target: \(rows()) \(subtitles())")
+        key(.tab)
+        check(text == root + "/LinkDir/" && rows() == ["inner.txt"],
+              "Tab steps into a symlinked folder and lists its contents: '\(text)' \(rows())")
+        key(.left)
+        type("LinkDir")
+        key(.return)
+        check(text == root + "/LinkDir/" && rows() == ["inner.txt"],
+              "Return steps into a symlinked folder: '\(text)' \(rows())")
+        clear()
 
         type("~")
         check(!rows().isEmpty, "'~' lists the home folder (\(rows().count) rows shown)")

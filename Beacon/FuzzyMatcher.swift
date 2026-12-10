@@ -26,10 +26,20 @@ struct FuzzyMatcher {
     /// gap between tiers, so it reorders matches of the same kind (among
     /// names starting with "s", the one opened most wins) without letting a
     /// weak match overtake a strong one.
+    /// Lowercases and folds Latin diacritics so unaccented queries ("cafe")
+    /// match accented names ("Café.pdf"), returning native contiguous UTF-8.
+    static func normalize(_ string: String) -> String {
+        var result = string.utf8.allSatisfy({ $0 < 0x80 })
+            ? string.lowercased()
+            : string.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        result.makeContiguousUTF8()
+        return result
+    }
+
     mutating func search(
         _ rawQuery: String, in apps: ContiguousArray<AppItem>, limit: Int = 8, boost: [String: Int] = [:]
     ) -> [AppItem] {
-        let query = Array(rawQuery.trimmingCharacters(in: .whitespaces).lowercased().utf8)
+        let query = Array(Self.normalize(rawQuery.trimmingCharacters(in: .whitespaces)).utf8)
         // Spaces only separate words in the query; the boundary matcher ignores them.
         let compact = query.filter { $0 != UInt8(ascii: " ") }
         guard !compact.isEmpty else { return [] }
@@ -71,26 +81,60 @@ struct FuzzyMatcher {
     /// the same order of preference as scoring. Only called for rows on
     /// screen, so it costs nothing during the search itself.
     mutating func matchedRanges(_ rawQuery: String, in name: String) -> [NSRange] {
-        let query = Array(rawQuery.trimmingCharacters(in: .whitespaces).lowercased().utf8)
+        let query = Array(Self.normalize(rawQuery.trimmingCharacters(in: .whitespaces)).utf8)
         let compact = query.filter { $0 != UInt8(ascii: " ") }
-        var lowered = name.lowercased()
-        lowered.makeContiguousUTF8()
-        // Byte offsets in the lowercased name only carry over to the original
-        // when lowercasing kept every byte in place.
-        guard !compact.isEmpty, lowered.utf8.count == name.utf8.count else { return [] }
+        guard !compact.isEmpty else { return [] }
 
-        let byteRanges: [Range<Int>] = Self.withBytes(lowered) { lowered in
-            Self.withBytes(name) { original in
-                Self.locate(query, compact, lowered, original, &wordStarts)
+        if name.utf8.allSatisfy({ $0 < 0x80 }) {
+            let lowered = Self.normalize(name)
+            let byteRanges: [Range<Int>] = Self.withBytes(lowered) { lowered in
+                Self.withBytes(name) { original in
+                    Self.locate(query, compact, lowered, original, &wordStarts)
+                }
+            }
+            let utf8 = name.utf8
+            return byteRanges.compactMap { range in
+                guard let start = utf8.index(utf8.startIndex, offsetBy: range.lowerBound, limitedBy: utf8.endIndex),
+                      let end = utf8.index(utf8.startIndex, offsetBy: range.upperBound, limitedBy: utf8.endIndex),
+                      start.samePosition(in: name) != nil, end.samePosition(in: name) != nil
+                else { return nil }
+                return NSRange(start..<end, in: name)
             }
         }
-        let utf8 = name.utf8
+
+        // Non-ASCII names may change UTF-8 byte length under diacritic folding
+        // ("Café.pdf" -> "cafe.pdf"). Fold character by character so matched
+        // byte offsets map back onto valid character boundaries in `name`.
+        var loweredBytes: [UInt8] = []
+        var casedBytes: [UInt8] = []
+        var charStarts: [String.Index] = []
+        var charEnds: [String.Index] = []
+        var index = name.startIndex
+        while index < name.endIndex {
+            let next = name.index(after: index)
+            let folded = Self.normalize(String(name[index..<next]))
+            let originalUTF8 = name[index..<next].utf8
+            let foldedUTF8 = folded.utf8
+            let sameByteCount = originalUTF8.count == foldedUTF8.count
+            var originalIter = originalUTF8.makeIterator()
+            for byte in foldedUTF8 {
+                loweredBytes.append(byte)
+                casedBytes.append(sameByteCount ? (originalIter.next() ?? byte) : byte)
+                charStarts.append(index)
+                charEnds.append(next)
+            }
+            index = next
+        }
+        let byteRanges: [Range<Int>] = loweredBytes.withUnsafeBufferPointer { lowered in
+            casedBytes.withUnsafeBufferPointer { cased in
+                Self.locate(query, compact, lowered, cased, &wordStarts)
+            }
+        }
         return byteRanges.compactMap { range in
-            guard let start = utf8.index(utf8.startIndex, offsetBy: range.lowerBound, limitedBy: utf8.endIndex),
-                  let end = utf8.index(utf8.startIndex, offsetBy: range.upperBound, limitedBy: utf8.endIndex),
-                  start.samePosition(in: name) != nil, end.samePosition(in: name) != nil
-            else { return nil }
-            return NSRange(start..<end, in: name)
+            guard !range.isEmpty, range.lowerBound >= 0, range.upperBound <= charEnds.count else { return nil }
+            let start = charStarts[range.lowerBound]
+            let end = charEnds[range.upperBound - 1]
+            return start <= end ? NSRange(start..<end, in: name) : nil
         }
     }
 
@@ -230,7 +274,10 @@ struct FuzzyMatcher {
             let current = cased[i], previous = cased[i - 1]
             let isUpper = current >= 0x41 && current <= 0x5A
             let afterLowerOrDigit = (previous >= 0x61 && previous <= 0x7A) || (previous >= 0x30 && previous <= 0x39)
-            return isUpper && afterLowerOrDigit
+            if isUpper && afterLowerOrDigit { return true }
+            let afterUpper = previous >= 0x41 && previous <= 0x5A
+            let beforeLower = i + 1 < cased.count && cased[i + 1] >= 0x61 && cased[i + 1] <= 0x7A
+            return isUpper && afterUpper && beforeLower
         }
         return false
     }

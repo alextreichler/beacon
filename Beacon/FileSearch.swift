@@ -60,10 +60,10 @@ final class FileSearch {
     }
 
     /// Starts a search, superseding any search still running.
-    func search(_ text: String) {
+    func search(_ text: String, boosts: [String: Int] = [:]) {
         // One letter matches a large part of the disk; wait for something more specific.
         guard text.count >= 2 else { return cancel() }
-        index.search(text) { [weak self] items in
+        index.search(text, boosts: boosts) { [weak self] items in
             // Through the run loop rather than the main dispatch queue, so that
             // results also arrive while the main queue is busy running a
             // nested run loop (a menu, or the self-test).
@@ -95,6 +95,7 @@ private final class FileIndex: @unchecked Sendable {
         /// Lowercased once at index time so searching does no allocation.
         let lowered: String
         let isFolder: Bool
+        let isSymlink: Bool
     }
 
     struct Folder {
@@ -105,6 +106,7 @@ private final class FileIndex: @unchecked Sendable {
     }
 
     private let root: String
+    private let cloudDocsPath: String
     private let cacheURL: URL?
     private let queue = DispatchQueue(label: "beacon.fileindex", qos: .utility)
     private let searchQueue = DispatchQueue(label: "beacon.filesearch", qos: .userInitiated)
@@ -146,6 +148,7 @@ private final class FileIndex: @unchecked Sendable {
 
     init(root: String, excluded: Set<String>, cacheURL: URL?) {
         self.root = root
+        self.cloudDocsPath = root + "/Library/Mobile Documents/com~apple~CloudDocs"
         self.excluded = excluded
         self.cacheURL = cacheURL
     }
@@ -155,6 +158,9 @@ private final class FileIndex: @unchecked Sendable {
     func start(onReady: @escaping @Sendable () -> Void) {
         queue.async {
             if let savedAt = self.load() {
+                if self.folders[self.cloudDocsPath] == nil, self.isIndexed(self.cloudDocsPath) {
+                    self.scanSubtree(self.cloudDocsPath, depth: self.depth(of: self.cloudDocsPath))
+                }
                 self.publish()
                 onReady()
                 // Replays everything that changed while Beacon was not running.
@@ -165,7 +171,7 @@ private final class FileIndex: @unchecked Sendable {
                 // delivered after it, on this same queue.
                 self.lastEventId = FSEventsGetCurrentEventId()
                 self.startStream()
-                self.scanSubtree(self.root, depth: 0, publishEvery: 4000)
+                self.scanAll(publishEvery: 4000)
                 self.publish()
                 self.save()
                 onReady()
@@ -191,7 +197,14 @@ private final class FileIndex: @unchecked Sendable {
             let removed = self.excluded.subtracting(newValue)
             self.excluded = newValue
             for path in added { self.removeSubtree(path) }
-            for path in removed where self.isIndexed(path) {
+            for path in removed {
+                if path == self.cloudDocsPath || self.cloudDocsPath.hasPrefix(path + "/") {
+                    if self.isIndexed(self.cloudDocsPath), self.folders[self.cloudDocsPath] == nil {
+                        self.scanSubtree(self.cloudDocsPath, depth: self.depth(of: self.cloudDocsPath))
+                    }
+                    continue
+                }
+                guard self.isIndexed(path) else { continue }
                 // Only if the folder that contains it is in the index.
                 let parent = (path as NSString).deletingLastPathComponent
                 guard self.folders[parent] != nil else { continue }
@@ -212,7 +225,7 @@ private final class FileIndex: @unchecked Sendable {
 
     /// `completion` is called on a background queue, and only if no newer
     /// search or cancellation has happened in the meantime.
-    func search(_ text: String, completion: @escaping @Sendable ([AppItem]) -> Void) {
+    func search(_ text: String, boosts: [String: Int] = [:], completion: @escaping @Sendable ([AppItem]) -> Void) {
         lock.lock()
         latestSearch += 1
         let number = latestSearch
@@ -228,7 +241,7 @@ private final class FileIndex: @unchecked Sendable {
             let folders = self.snapshot
             self.lock.unlock()
 
-            let query = Array(text.trimmingCharacters(in: .whitespaces).lowercased().utf8)
+            let query = Array(FuzzyMatcher.normalize(text.trimmingCharacters(in: .whitespaces)).utf8)
             let compact = query.filter { $0 != UInt8(ascii: " ") }
             let words = query.split(separator: UInt8(ascii: " ")).map { Array($0) }
             guard !compact.isEmpty else { return }
@@ -243,10 +256,14 @@ private final class FileIndex: @unchecked Sendable {
                 let folder: Int32
                 let entry: Int32
             }
+            let boostedFolders: Set<String> = boosts.isEmpty
+                ? []
+                : Set(boosts.keys.map { ($0 as NSString).deletingLastPathComponent })
             var hits: [Hit] = []
             var matcher = FuzzyMatcher()
             for (folderIndex, folder) in folders.enumerated() {
                 if folderIndex & 255 == 0, !isCurrent() { return }   // the user has typed more; give up
+                let folderHasBoost = !boostedFolders.isEmpty && boostedFolders.contains(folder.path)
                 for (entryIndex, entry) in folder.entries.enumerated() {
                     var score = matcher.score(query: query, compact: compact, name: entry.name, lowered: entry.lowered)
                     if score == 0, words.count > 1 {
@@ -258,6 +275,9 @@ private final class FileIndex: @unchecked Sendable {
                         if allPresent == true { score = 1_000 }
                     }
                     guard score > 0 else { continue }
+                    if folderHasBoost, score < 10_000, let extra = boosts[folder.path + "/" + entry.name], extra > 0 {
+                        score += min(extra, 900)
+                    }
                     hits.append(Hit(
                         score: Int32(score), depth: folder.depth,
                         length: UInt16(min(entry.name.utf8.count, Int(UInt16.max))),
@@ -308,28 +328,54 @@ private final class FileIndex: @unchecked Sendable {
             }
             guard !name.hasPrefix(".") else { continue }
             var isFolder = item.pointee.d_type == DT_DIR
+            var isSymlink = item.pointee.d_type == DT_LNK
             if item.pointee.d_type == DT_UNKNOWN {
                 var info = stat()
-                isFolder = lstat(folder + "/" + name, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+                if lstat(folder + "/" + name, &info) == 0 {
+                    isFolder = info.st_mode & S_IFMT == S_IFDIR
+                    isSymlink = info.st_mode & S_IFMT == S_IFLNK
+                }
+            }
+            if isSymlink {
+                var target = stat()
+                let fullPath = folder + "/" + name
+                if stat(fullPath, &target) == 0, target.st_mode & S_IFMT == S_IFDIR {
+                    let resolved = (fullPath as NSString).resolvingSymlinksInPath
+                    let targetName = (resolved as NSString).lastPathComponent
+                    if let dot = targetName.lastIndex(of: "."),
+                       Self.packageExtensions.contains(targetName[targetName.index(after: dot)...].lowercased()) {
+                        isFolder = false
+                    } else {
+                        isFolder = true
+                    }
+                }
             }
             if isFolder, let dot = name.lastIndex(of: "."),
                Self.packageExtensions.contains(name[name.index(after: dot)...].lowercased()) {
                 isFolder = false
             }
             name.makeContiguousUTF8()
-            entries.append(Self.entry(name: name, isFolder: isFolder))
+            entries.append(Self.entry(name: name, isFolder: isFolder, isSymlink: isSymlink))
         }
         return entries
     }
 
-    private static func entry(name: String, isFolder: Bool) -> Entry {
-        var lowered = name.lowercased()
-        lowered.makeContiguousUTF8()
-        return Entry(name: name, lowered: lowered, isFolder: isFolder)
+    private static func entry(name: String, isFolder: Bool, isSymlink: Bool = false) -> Entry {
+        Entry(name: name, lowered: FuzzyMatcher.normalize(name), isFolder: isFolder, isSymlink: isSymlink)
     }
 
     private func depth(of path: String) -> Int {
-        path.dropFirst(root.count).split(separator: "/").count
+        if path == cloudDocsPath || path.hasPrefix(cloudDocsPath + "/") {
+            return 1 + path.dropFirst(cloudDocsPath.count).split(separator: "/").count
+        }
+        return path.dropFirst(root.count).split(separator: "/").count
+    }
+
+    private func scanAll(publishEvery: Int = .max) {
+        scanSubtree(root, depth: 0, publishEvery: publishEvery)
+        if isIndexed(cloudDocsPath) {
+            scanSubtree(cloudDocsPath, depth: depth(of: cloudDocsPath), publishEvery: publishEvery)
+        }
     }
 
     /// Indexes `folder` and everything indexable beneath it.
@@ -339,7 +385,7 @@ private final class FileIndex: @unchecked Sendable {
         unsaved = true
         if folders.count % publishEvery == 0 { publish() }   // early results during the first scan
         guard depth < Self.maxDepth else { return }
-        for entry in entries where entry.isFolder && isIndexable(name: entry.name, in: folder) {
+        for entry in entries where entry.isFolder && !entry.isSymlink && isIndexable(name: entry.name, in: folder) {
             scanSubtree(folder + "/" + entry.name, depth: depth + 1, publishEvery: publishEvery)
         }
     }
@@ -356,7 +402,7 @@ private final class FileIndex: @unchecked Sendable {
     /// searches keep using the previous index meanwhile.
     private func rebuild() {
         folders.removeAll()
-        scanSubtree(root, depth: 0)
+        scanAll()
         publish()
         save()
     }
@@ -371,6 +417,12 @@ private final class FileIndex: @unchecked Sendable {
 
     /// Whether a path reported by FSEvents lies inside the indexed tree.
     private func isIndexed(_ path: String) -> Bool {
+        if path == cloudDocsPath || path.hasPrefix(cloudDocsPath + "/") {
+            let components = path.dropFirst(cloudDocsPath.count).split(separator: "/")
+            if 1 + components.count > Self.maxDepth { return false }
+            if components.contains(where: { $0.hasPrefix(".") || Self.skippedNames.contains(String($0)) }) { return false }
+            return !excluded.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
         guard path == root || path.hasPrefix(root + "/") else { return false }
         let components = path.dropFirst(root.count).split(separator: "/")
         if components.count > Self.maxDepth { return false }
@@ -442,6 +494,19 @@ private final class FileIndex: @unchecked Sendable {
                 rebuild()
                 return
             }
+            if flag & mustRescan != 0, cloudDocsPath.hasPrefix(path + "/") {
+                if isIndexed(path) {
+                    removeSubtree(path)
+                    scanAll()
+                } else {
+                    removeSubtree(cloudDocsPath)
+                    if isIndexed(cloudDocsPath) {
+                        scanSubtree(cloudDocsPath, depth: depth(of: cloudDocsPath))
+                    }
+                }
+                changed = true
+                continue
+            }
             guard isIndexed(path) else { continue }
             changed = true
             let depth = self.depth(of: path)
@@ -456,8 +521,8 @@ private final class FileIndex: @unchecked Sendable {
                 removeSubtree(path)   // the folder itself is gone
                 continue
             }
-            let before = Set((folders[path]?.entries ?? []).lazy.filter(\.isFolder).map(\.name))
-            let after = Set(entries.lazy.filter(\.isFolder).map(\.name))
+            let before = Set((folders[path]?.entries ?? []).lazy.filter { $0.isFolder && !$0.isSymlink }.map(\.name))
+            let after = Set(entries.lazy.filter { $0.isFolder && !$0.isSymlink }.map(\.name))
             folders[path] = Folder(path: path, depth: UInt8(min(depth, 255)), entries: entries)
             unsaved = true
             // A folder that appeared (created, moved in, unzipped) arrives with
@@ -526,7 +591,7 @@ private final class FileIndex: @unchecked Sendable {
             put(UInt32(folder.entries.count))
             for entry in folder.entries {
                 put(entry.name)
-                put(UInt8(entry.isFolder ? 1 : 0))
+                put(UInt8((entry.isFolder ? 1 : 0) | (entry.isSymlink ? 2 : 0)))
             }
         }
         do {
@@ -562,8 +627,8 @@ private final class FileIndex: @unchecked Sendable {
                 var entries: [Entry] = []
                 entries.reserveCapacity(Int(entryCount))
                 for _ in 0..<entryCount {
-                    guard let name = reader.string(), let isFolder = reader.integer(UInt8.self) else { return nil }
-                    entries.append(Self.entry(name: name, isFolder: isFolder == 1))
+                    guard let name = reader.string(), let flags = reader.integer(UInt8.self) else { return nil }
+                    entries.append(Self.entry(name: name, isFolder: flags & 1 != 0, isSymlink: flags & 2 != 0))
                 }
                 result[path] = Folder(path: path, depth: UInt8(min(depth(of: path), 255)), entries: entries)
             }

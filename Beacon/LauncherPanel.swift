@@ -128,6 +128,8 @@ final class LauncherPanelController: NSObject {
     private var showingRecents = false
     /// The file Quick Look is showing, if its panel is up.
     private var previewURL: NSURL?
+    /// Dismisses the launcher when clicking outside both panels during Quick Look.
+    private var previewClickMonitor: Any?
     /// Row the actions menu was opened for.
     private var menuRow = -1
     private let icons = IconLoader()
@@ -306,7 +308,7 @@ final class LauncherPanelController: NSObject {
             results = commands.results(for: commandQuery, limit: Layout.browseLimit)
         } else if showingRecents {
             // Nothing typed: offer what was opened last.
-            results = Recents.items()
+            results = Recents.items(apps: indexer.apps)
         } else if let browseQuery, browseQuery.namesFolder {
             // A path: list that folder.
             results = listEntries(browseQuery, limit: Layout.browseLimit)
@@ -319,7 +321,7 @@ final class LauncherPanelController: NSObject {
             }
             // ...and, a moment later, files with that name from anywhere in the
             // home folder (see `addSearchResults`).
-            fileSearch.search(query.trimmingCharacters(in: .whitespaces))
+            fileSearch.search(query.trimmingCharacters(in: .whitespaces), boosts: boosts)
         }
         if let calculation {
             // A sum: its answer goes first. The Calculator app lends its icon.
@@ -699,13 +701,38 @@ final class LauncherPanelController: NSObject {
         preview.level = panel.level
         preview.orderFront(nil)
         preview.reloadData()
+        installPreviewClickMonitor()
     }
 
     private func closePreview() {
+        if let monitor = previewClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            previewClickMonitor = nil
+        }
         if isPreviewing { QLPreviewPanel.shared().orderOut(nil) }
         previewURL = nil
         // Order matters: the panel asks for its item count while closing.
         if QLPreviewPanel.sharedPreviewPanelExists() { QLPreviewPanel.shared().reloadData() }
+    }
+
+    private func installPreviewClickMonitor() {
+        if let monitor = previewClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            previewClickMonitor = nil
+        }
+        previewClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard self.isPreviewing else {
+                    self.closePreview()
+                    return
+                }
+                let point = NSEvent.mouseLocation
+                if !self.panel.frame.contains(point), !QLPreviewPanel.shared().frame.contains(point) {
+                    self.hide()
+                }
+            }
+        }
     }
 
     /// The selection moved while the preview is up: show the new item.
@@ -1139,6 +1166,10 @@ extension LauncherPanelController: NSWindowDelegate {
         // user clicking elsewhere: stay open and take the keyboard back, so the
         // arrow keys keep working under the preview.
         if isPreviewing, !isHiding {
+            if let key = NSApp.keyWindow, key !== panel, key !== QLPreviewPanel.shared() {
+                hide()
+                return
+            }
             panel.makeKey()
             return
         }

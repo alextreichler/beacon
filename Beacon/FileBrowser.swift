@@ -186,7 +186,16 @@ final class FileBrowser {
             // files: Return opens them rather than stepping inside. Only names
             // with an extension can be packages, which keeps this check rare.
             var isFolder = info.st_mode & S_IFMT == S_IFDIR
-            if isFolder, name.contains("."), NSWorkspace.shared.isFilePackage(atPath: path) { isFolder = false }
+            if info.st_mode & S_IFMT == S_IFLNK {
+                var target = Darwin.stat()
+                if fstatat(descriptor, name, &target, 0) == 0, target.st_mode & S_IFMT == S_IFDIR {
+                    let resolved = (path as NSString).resolvingSymlinksInPath
+                    isFolder = !((resolved as NSString).lastPathComponent.contains(".")
+                        && NSWorkspace.shared.isFilePackage(atPath: resolved))
+                }
+            } else if isFolder, name.contains("."), NSWorkspace.shared.isFilePackage(atPath: path) {
+                isFolder = false
+            }
 
             let seconds = Int(info.st_mtimespec.tv_sec)
             result.stats[path] = FileStat(mode: info.st_mode, size: Int64(info.st_size), modified: seconds)

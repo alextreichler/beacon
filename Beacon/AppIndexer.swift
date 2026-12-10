@@ -29,19 +29,13 @@ struct AppItem: Sendable, Equatable {
         // UTF-8 storage here lets the matcher borrow the bytes without copying.
         var name = name
         name.makeContiguousUTF8()
-        var lowered = name.lowercased()
-        lowered.makeContiguousUTF8()
         self.name = name
-        self.loweredName = lowered
+        self.loweredName = FuzzyMatcher.normalize(name)
         self.bundlePath = bundlePath
         self.lastModified = lastModified
         self.kind = kind
         self.tag = tag
-        self.alternates = alternates.map {
-            var lowered = $0.lowercased()
-            lowered.makeContiguousUTF8()
-            return lowered
-        }
+        self.alternates = alternates.map { FuzzyMatcher.normalize($0) }
     }
 }
 
