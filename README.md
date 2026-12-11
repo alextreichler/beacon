@@ -2,6 +2,10 @@
 
 A minimal, fast launcher and file browser for macOS, written in pure Swift and AppKit with no dependencies.
 
+<p align="center">
+  <img src="assets/search.png" width="700" alt="Beacon search panel showing apps and files">
+</p>
+
 - Press **Option + Space** (or double-tap **Command**) to open the search panel.
 - Type to find apps: matches prefixes, word initials (`vsc` finds Visual Studio Code) and substrings, and puts the apps you open most first.
 - Type a path to browse files, newest first, with names coloured by type.
@@ -91,6 +95,13 @@ A few words turn the launcher into a list of things to act on:
 | `sleep` | | Puts the Mac to sleep |
 | `emptytrash` | | Asks Finder to empty the Trash |
 | `dark` | | Switches macOS between light and dark |
+
+<p align="center">
+  <img src="assets/quit.png" width="700" alt="Beacon quit command listing running applications">
+</p>
+<p align="center">
+  <img src="assets/focus.png" width="700" alt="Beacon focus command filtering open windows">
+</p>
 
 - Keep typing to narrow a list (`quit saf`, `close inbox`, `focus term`, `clip invoice`).
 - The `quit`, `forcequit`, `close` and `eject` lists stay open so you can deal with several in a row; press **Escape** when done.
