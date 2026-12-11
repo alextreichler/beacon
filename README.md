@@ -1,9 +1,15 @@
-# Beacon
+<p align="center">
+  <img src="./assets/icon.png" width="108" height="108" alt="Beacon app icon">
+</p>
 
-A minimal, fast launcher and file browser for macOS, written in pure Swift and AppKit with no dependencies.
+<h1 align="center">Beacon</h1>
 
 <p align="center">
-  <img src="assets/search.png" width="700" alt="Beacon search panel showing apps and files">
+  A minimal, fast launcher and file browser for macOS, written in pure Swift and AppKit with no dependencies.
+</p>
+
+<p align="center">
+  <img src="./assets/search.png" width="700" alt="Beacon search panel showing apps and files">
 </p>
 
 - Press **Option + Space** (or double-tap **Command**) to open the search panel.
@@ -97,10 +103,10 @@ A few words turn the launcher into a list of things to act on:
 | `dark` | | Switches macOS between light and dark |
 
 <p align="center">
-  <img src="assets/quit.png" width="700" alt="Beacon quit command listing running applications">
+  <img src="./assets/quit.png" width="700" alt="Beacon quit command listing running applications">
 </p>
 <p align="center">
-  <img src="assets/focus.png" width="700" alt="Beacon focus command filtering open windows">
+  <img src="./assets/focus.png" width="700" alt="Beacon focus command filtering open windows">
 </p>
 
 - Keep typing to narrow a list (`quit saf`, `close inbox`, `focus term`, `clip invoice`).
@@ -180,24 +186,3 @@ make install SIGN="Apple Development: Your Name (TEAMID)"
 | `make clean` | Removes `build/` |
 
 `build/Beacon.app/Contents/MacOS/Beacon --show [query]` opens the launcher immediately, optionally with a query typed, and prints errors to the terminal. `--settings [section]` opens the settings window, optionally on a named section.
-
-## Layout
-
-| File | Role |
-| --- | --- |
-| `Beacon/AppDelegate.swift` | Entry point, menu bar item, wiring |
-| `Beacon/HotkeyManager.swift` | Carbon global hotkey and the double-tap modifier monitor |
-| `Beacon/LauncherPanel.swift` | The floating panel, search field and results table |
-| `Beacon/AppIndexer.swift` | Scans app folders and watches them with FSEvents |
-| `Beacon/FuzzyMatcher.swift` | Scoring and ranking |
-| `Beacon/Settings.swift` | Saved preferences and the settings window |
-| `Beacon/Theme.swift` | Themes and their colour palettes |
-| `Beacon/FileBrowser.swift` | Folder listing for browse mode |
-| `Beacon/Commands.swift` | `quit`, `close`, `focus`, `clip`, `caffeinate`, `uuid`, `ip` and the other commands |
-| `Beacon/SystemPanes.swift` | Built-in macOS 14+ System Settings deep links |
-| `Beacon/WebQuery.swift` | Direct URL (`https://…`, `localhost:…`) and web search bang (`g`, `ddg`, `gh`) parsing |
-| `Beacon/ClipboardHistory.swift` | Lightweight in-memory clipboard history with Quick Look preview support |
-| `Beacon/FileSearch.swift` | File-name index of the home folder, saved between launches, and search over it |
-| `Beacon/Calculator.swift` | Works out sums, byte sizes and unit conversions typed into the search field |
-| `tools/SelfTest.swift` | Key-press driven checks, run by `make test` |
-| `tools/make-icon.swift` | Renders the app icon |
