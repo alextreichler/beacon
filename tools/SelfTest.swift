@@ -271,6 +271,128 @@ enum SelfTest {
         }
         clear()
 
+        // --- package fast-path & hidden dot-directories in FileBrowser
+        try? fm.createDirectory(atPath: root + "/.git", withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: root + "/Sample.app", withIntermediateDirectories: true)
+        launcher.hide(); launcher.show()
+        type(root + "/.g")
+        check(rows() == [".git/"], "hidden dot-directory with no extension stays browsable as a folder: \(rows())")
+        clear()
+        type(root + "/Sample")
+        check(rows() == ["Sample.app"], "bundle extension fast-path treats .app directory as a single item: \(rows())")
+        clear()
+        try? fm.removeItem(atPath: root + "/.git")
+        try? fm.removeItem(atPath: root + "/Sample.app")
+
+        // --- FileIndex v4 relative-path cache round-trip, ranking & parallel Top-20
+        func searchIndex(
+            _ index: FileIndex, _ query: String, boosts: [String: Int] = [:]
+        ) -> (items: [AppItem], stats: [String: FileStat]) {
+            nonisolated(unsafe) var captured: ([AppItem], [String: FileStat]) = ([], [:])
+            let done = DispatchSemaphore(value: 0)
+            index.search(query, boosts: boosts) { items, stats in
+                captured = (items, stats)
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 5)
+            return captured
+        }
+
+        let indexRoot = root + "/fileindex"
+        let cacheURL = URL(fileURLWithPath: root + "/fileindex.cache")
+        try? fm.createDirectory(atPath: indexRoot + "/sub/deep", withIntermediateDirectories: true)
+        fm.createFile(atPath: indexRoot + "/report.txt", contents: Data("abc".utf8))
+        fm.createFile(atPath: indexRoot + "/report.txt.bak", contents: Data("abc".utf8))
+        fm.createFile(atPath: indexRoot + "/report-draft.txt", contents: Data("abc".utf8))
+        fm.createFile(atPath: indexRoot + "/report-summary.txt", contents: Data("abc".utf8))
+        fm.createFile(atPath: indexRoot + "/sub/meeting-notes.txt", contents: Data("abc".utf8))
+        fm.createFile(atPath: indexRoot + "/sub/deep/report-draft.txt", contents: Data("abc".utf8))
+
+        let firstIndex = FileIndex(root: indexRoot, excluded: [], cacheURL: cacheURL)
+        let firstReady = DispatchSemaphore(value: 0)
+        firstIndex.start { firstReady.signal() }
+        check(firstReady.wait(timeout: .now() + 5) == .success, "temporary FileIndex finishes initial scan")
+        firstIndex.stop()
+
+        let cacheData = (try? Data(contentsOf: cacheURL)) ?? Data()
+        check(
+            cacheData.range(of: Data("4|".utf8)) != nil
+                && cacheData.range(of: Data((indexRoot + "/sub").utf8)) == nil,
+            "saved FileIndex uses v4 signature and stores folder paths relative to root (\(cacheData.count) bytes)"
+        )
+
+        let secondIndex = FileIndex(root: indexRoot, excluded: [], cacheURL: cacheURL)
+        let secondReady = DispatchSemaphore(value: 0)
+        secondIndex.start { secondReady.signal() }
+        check(
+            secondReady.wait(timeout: .now() + 5) == .success && secondIndex.loadedFromCache,
+            "second FileIndex round-trips from the v4 relative-path cache"
+        )
+
+        let multiWord = searchIndex(secondIndex, "notes meeting")
+        check(
+            multiWord.items.map(\.name) == ["meeting-notes.txt"]
+                && multiWord.stats[indexRoot + "/sub/meeting-notes.txt"] != nil,
+            "multi-word search finds out-of-order words and pre-computes FileStat: \(multiWord.items.map(\.name))"
+        )
+
+        let unboostedReport = searchIndex(secondIndex, "report")
+        check(
+            unboostedReport.items.map(\.bundlePath) == [
+                indexRoot + "/report.txt",
+                indexRoot + "/report.txt.bak",
+                indexRoot + "/report-draft.txt",
+                indexRoot + "/sub/deep/report-draft.txt",
+                indexRoot + "/report-summary.txt",
+            ],
+            "unboosted ranking orders by length and breaks ties by folder depth: \(unboostedReport.items.map(\.bundlePath))"
+        )
+
+        let boostedReport = searchIndex(
+            secondIndex, "report", boosts: [indexRoot + "/report-summary.txt": 400]
+        )
+        check(
+            boostedReport.items.first?.bundlePath == indexRoot + "/report-summary.txt",
+            "frecency boost reorders equal-tier FileSearch matches: \(boostedReport.items.map(\.name))"
+        )
+
+        let exactVsBoost = searchIndex(
+            secondIndex, "report.txt", boosts: [indexRoot + "/report.txt.bak": 900]
+        )
+        check(
+            exactVsBoost.items.first?.bundlePath == indexRoot + "/report.txt",
+            "exact filename match still outranks a maximally boosted prefix match: \(exactVsBoost.items.map(\.name))"
+        )
+        secondIndex.stop()
+        try? fm.removeItem(atPath: indexRoot)
+        try? fm.removeItem(at: cacheURL)
+
+        // Parallel (> 4,000 folders) Top-20 + >= 7,000 tier cutoff check
+        var syntheticFolders: [(relativePath: String, entries: [(name: String, isFolder: Bool)])] = []
+        syntheticFolders.reserveCapacity(4_500)
+        for i in 0..<4_500 {
+            var entries: [(name: String, isFolder: Bool)] = [
+                ("zz_target_substring_\(i).txt", false),
+                ("t_r_g_t_\(i).txt", false),
+            ]
+            if i % 180 == 0 {
+                let rank = i / 180   // 25 prefix hits (0...24) spread across chunks
+                entries.append((String(format: "target-%02d-extra-%02d.txt", rank, rank), false))
+            }
+            syntheticFolders.append(("dir\(i)", entries))
+        }
+        let parallelIndex = FileIndex.makeForTesting(root: "/tmp/beacon-synthetic", folders: syntheticFolders)
+        let parallelHits = searchIndex(
+            parallelIndex, "target",
+            boosts: ["/tmp/beacon-synthetic/dir4320/target-24-extra-24.txt": 300]
+        )
+        check(
+            parallelHits.items.count == 20
+                && parallelHits.items.first?.name == "target-24-extra-24.txt"
+                && parallelHits.items.allSatisfy({ $0.name.hasPrefix("target-") }),
+            "parallel >4,000-folder Top-20 search merges boosted prefix hits and cuts off low-tier decoys: \(parallelHits.items.prefix(3).map(\.name))"
+        )
+
         // --- sums
         let sums: [(String, String?)] = [
             ("1920*1080", "2073600"), ("0xff << 4", "4080"), ("4096 / 64", "64"), ("2^10", "1024"),

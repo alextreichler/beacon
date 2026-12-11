@@ -18,8 +18,9 @@ import Foundation
 /// so they are delivered through `onResults` rather than returned.
 @MainActor
 final class FileSearch {
-    /// Called with the text that was searched for and the matches, best first.
-    var onResults: ((String, [AppItem]) -> Void)?
+    /// Called with the text that was searched for, the matches (best first),
+    /// and pre-computed `lstat` metadata for each match.
+    var onResults: ((String, [AppItem], [String: FileStat]) -> Void)?
     /// `isIndexing` changed.
     var onIndexingChange: (() -> Void)?
     /// True until the first complete index is available (a saved one, or the
@@ -63,12 +64,12 @@ final class FileSearch {
     func search(_ text: String, boosts: [String: Int] = [:]) {
         // One letter matches a large part of the disk; wait for something more specific.
         guard text.count >= 2 else { return cancel() }
-        index.search(text, boosts: boosts) { [weak self] items in
+        index.search(text, boosts: boosts) { [weak self] items, stats in
             // Through the run loop rather than the main dispatch queue, so that
             // results also arrive while the main queue is busy running a
             // nested run loop (a menu, or the self-test).
             RunLoop.main.perform(inModes: [.common]) {
-                MainActor.assumeIsolated { self?.onResults?(text, items) }
+                MainActor.assumeIsolated { self?.onResults?(text, items, stats) }
             }
         }
     }
@@ -89,7 +90,7 @@ final class FileSearch {
 /// a separate queue against `snapshot`, an immutable copy that is swapped in
 /// under a lock, so a search never waits for a scan and never sees a
 /// half-updated index.
-private final class FileIndex: @unchecked Sendable {
+final class FileIndex: @unchecked Sendable {
     struct Entry {
         let name: String
         /// Lowercased once at index time so searching does no allocation.
@@ -147,17 +148,54 @@ private final class FileIndex: @unchecked Sendable {
     private static let saveDelay: TimeInterval = 60
 
     init(root: String, excluded: Set<String>, cacheURL: URL?) {
-        self.root = root
-        self.cloudDocsPath = root + "/Library/Mobile Documents/com~apple~CloudDocs"
+        let trimmed = root.count > 1 && root.hasSuffix("/") ? String(root.dropLast()) : root
+        self.root = trimmed
+        self.cloudDocsPath = (trimmed == "/" ? "" : trimmed) + "/Library/Mobile Documents/com~apple~CloudDocs"
         self.excluded = excluded
         self.cacheURL = cacheURL
     }
+
+    #if SELFTEST
+    private(set) var loadedFromCache = false
+
+    static func makeForTesting(
+        root: String,
+        folders synthetic: [(relativePath: String, entries: [(name: String, isFolder: Bool)])]
+    ) -> FileIndex {
+        let index = FileIndex(root: root, excluded: [], cacheURL: nil)
+        let prefix = index.root == "/" ? "/" : index.root + "/"
+        var list = ContiguousArray<Folder>()
+        list.reserveCapacity(synthetic.count)
+        for item in synthetic {
+            let path = item.relativePath.isEmpty ? index.root : prefix + item.relativePath
+            var entries: [Entry] = []
+            entries.reserveCapacity(item.entries.count)
+            for raw in item.entries {
+                var name = raw.name
+                name.makeContiguousUTF8()
+                entries.append(Self.entry(name: name, isFolder: raw.isFolder))
+            }
+            list.append(Folder(
+                path: path,
+                depth: UInt8(min(index.depth(of: path), 255)),
+                entries: entries
+            ))
+        }
+        index.lock.lock()
+        index.snapshot = list
+        index.lock.unlock()
+        return index
+    }
+    #endif
 
     /// `onReady` is called (on a background queue) once a complete index is
     /// available to search.
     func start(onReady: @escaping @Sendable () -> Void) {
         queue.async {
             if let savedAt = self.load() {
+                #if SELFTEST
+                self.loadedFromCache = true
+                #endif
                 if self.folders[self.cloudDocsPath] == nil, self.isIndexed(self.cloudDocsPath) {
                     self.scanSubtree(self.cloudDocsPath, depth: self.depth(of: self.cloudDocsPath))
                 }
@@ -225,7 +263,11 @@ private final class FileIndex: @unchecked Sendable {
 
     /// `completion` is called on a background queue, and only if no newer
     /// search or cancellation has happened in the meantime.
-    func search(_ text: String, boosts: [String: Int] = [:], completion: @escaping @Sendable ([AppItem]) -> Void) {
+    func search(
+        _ text: String,
+        boosts: [String: Int] = [:],
+        completion: @escaping @Sendable ([AppItem], [String: FileStat]) -> Void
+    ) {
         lock.lock()
         latestSearch += 1
         let number = latestSearch
@@ -246,63 +288,216 @@ private final class FileIndex: @unchecked Sendable {
             let words = query.split(separator: UInt8(ascii: " ")).map { Array($0) }
             guard !compact.isEmpty else { return }
 
-            // Every name is scored as it is met, the same way app names are
-            // (exact, prefix, word start, initials, substring), so the best
-            // match wins wherever it is; how deep it sits only breaks ties.
-            struct Hit {
-                let score: Int32
-                let depth: UInt8
-                let length: UInt16
-                let folder: Int32
-                let entry: Int32
-            }
             let boostedFolders: Set<String> = boosts.isEmpty
                 ? []
                 : Set(boosts.keys.map { ($0 as NSString).deletingLastPathComponent })
-            var hits: [Hit] = []
-            var matcher = FuzzyMatcher()
-            for (folderIndex, folder) in folders.enumerated() {
-                if folderIndex & 255 == 0, !isCurrent() { return }   // the user has typed more; give up
-                let folderHasBoost = !boostedFolders.isEmpty && boostedFolders.contains(folder.path)
-                for (entryIndex, entry) in folder.entries.enumerated() {
-                    var score = matcher.score(query: query, compact: compact, name: entry.name, lowered: entry.lowered)
-                    if score == 0, words.count > 1 {
-                        // Several words in an order the matcher has no tier for
-                        // ("notes meeting" for "meeting-notes.txt").
-                        let allPresent = entry.lowered.utf8.withContiguousStorageIfAvailable { name in
-                            words.allSatisfy { memmem(name.baseAddress, name.count, $0, $0.count) != nil }
-                        }
-                        if allPresent == true { score = 1_000 }
-                    }
-                    guard score > 0 else { continue }
-                    if folderHasBoost, score < 10_000, let extra = boosts[folder.path + "/" + entry.name], extra > 0 {
-                        score += min(extra, 900)
-                    }
-                    hits.append(Hit(
-                        score: Int32(score), depth: folder.depth,
-                        length: UInt16(min(entry.name.utf8.count, Int(UInt16.max))),
-                        folder: Int32(folderIndex), entry: Int32(entryIndex)
-                    ))
+
+            var topHits: TopHits
+            if folders.count > 4_000 {
+                let chunkSize = max(2_048, (folders.count + ProcessInfo.processInfo.activeProcessorCount - 1)
+                    / max(2, ProcessInfo.processInfo.activeProcessorCount))
+                let chunkCount = (folders.count + chunkSize - 1) / chunkSize
+                let collector = ChunkCollector(limit: Self.resultLimit)
+                DispatchQueue.concurrentPerform(iterations: chunkCount) { chunk in
+                    let start = chunk * chunkSize
+                    let end = min(start + chunkSize, folders.count)
+                    guard start < end else { return }
+                    let local = Self.searchChunk(
+                        range: start..<end, folders: folders,
+                        query: query, compact: compact, words: words,
+                        boosts: boosts, boostedFolders: boostedFolders,
+                        isCurrent: isCurrent
+                    )
+                    collector.merge(local)
                 }
+                topHits = collector.finish()
+            } else {
+                topHits = Self.searchChunk(
+                    range: 0..<folders.count, folders: folders,
+                    query: query, compact: compact, words: words,
+                    boosts: boosts, boostedFolders: boostedFolders,
+                    isCurrent: isCurrent
+                )
             }
             guard isCurrent() else { return }
 
-            hits.sort {
-                if $0.score != $1.score { return $0.score > $1.score }
-                if $0.depth != $1.depth { return $0.depth < $1.depth }
-                if $0.length != $1.length { return $0.length < $1.length }
-                return ($0.folder, $0.entry) < ($1.folder, $1.entry)
-            }
-            let ranked = hits.prefix(Self.resultLimit).map { hit -> AppItem in
+            let winners = topHits.sorted()
+            var stats: [String: FileStat] = [:]
+            stats.reserveCapacity(winners.count)
+            let ranked = winners.map { hit -> AppItem in
                 let folder = folders[Int(hit.folder)]
                 let entry = folder.entries[Int(hit.entry)]
+                let path = folder.path + "/" + entry.name
+                var info = stat()
+                if lstat(path, &info) == 0 {
+                    stats[path] = FileStat(
+                        mode: info.st_mode, size: Int64(info.st_size), modified: Int(info.st_mtimespec.tv_sec)
+                    )
+                }
                 return AppItem(
-                    name: entry.name, bundlePath: folder.path + "/" + entry.name,
+                    name: entry.name, bundlePath: path,
                     lastModified: .distantPast, kind: entry.isFolder ? .folder : .file
                 )
             }
-            if isCurrent() { completion(ranked) }
+            if isCurrent() { completion(ranked, stats) }
         }
+    }
+
+    // Every name is scored as it is met, the same way app names are (exact,
+    // prefix, word start, initials, substring), so the best match wins wherever
+    // it is; how deep it sits only breaks ties.
+    private struct Hit: Sendable {
+        let score: Int32
+        let depth: UInt8
+        let length: UInt16
+        let folder: Int32
+        let entry: Int32
+    }
+
+    /// Fixed-capacity min-quality heap keeping only the best `limit` hits and
+    /// tracking the 20th-place `(score, depth, length)` key for O(1) cutoffs.
+    private struct TopHits: Sendable {
+        let limit: Int
+        private(set) var items: [Hit] = []
+        private(set) var worstKey: (score: Int32, depth: UInt8, length: UInt16) = (0, .max, .max)
+
+        init(limit: Int) {
+            self.limit = limit
+            items.reserveCapacity(limit)
+        }
+
+        var isFull: Bool { items.count == limit }
+        var worstScore: Int32 { isFull ? worstKey.score : 0 }
+
+        static func isBetter(_ lhs: Hit, than rhs: Hit) -> Bool {
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.depth != rhs.depth { return lhs.depth < rhs.depth }
+            if lhs.length != rhs.length { return lhs.length < rhs.length }
+            return (lhs.folder, lhs.entry) < (rhs.folder, rhs.entry)
+        }
+
+        func accepts(score: Int32, depth: UInt8, length: UInt16) -> Bool {
+            guard isFull else { return true }
+            if score != worstKey.score { return score > worstKey.score }
+            if depth != worstKey.depth { return depth < worstKey.depth }
+            return length <= worstKey.length
+        }
+
+        mutating func offer(_ hit: Hit) {
+            guard limit > 0 else { return }
+            if items.count < limit {
+                items.append(hit)
+                siftUp(items.count - 1)
+                if items.count == limit {
+                    worstKey = (items[0].score, items[0].depth, items[0].length)
+                }
+                return
+            }
+            guard Self.isBetter(hit, than: items[0]) else { return }
+            items[0] = hit
+            siftDown(0)
+            worstKey = (items[0].score, items[0].depth, items[0].length)
+        }
+
+        mutating func merge(_ other: TopHits) {
+            for hit in other.items { offer(hit) }
+        }
+
+        func sorted() -> [Hit] {
+            items.sorted(by: Self.isBetter)
+        }
+
+        private mutating func siftUp(_ start: Int) {
+            var index = start
+            while index > 0 {
+                let parent = (index - 1) >> 1
+                guard Self.isBetter(items[parent], than: items[index]) else { break }
+                items.swapAt(parent, index)
+                index = parent
+            }
+        }
+
+        private mutating func siftDown(_ start: Int) {
+            var index = start
+            let count = items.count
+            while true {
+                let left = (index << 1) + 1
+                guard left < count else { break }
+                var worst = index
+                if Self.isBetter(items[worst], than: items[left]) { worst = left }
+                let right = left + 1
+                if right < count, Self.isBetter(items[worst], than: items[right]) { worst = right }
+                guard worst != index else { break }
+                items.swapAt(index, worst)
+                index = worst
+            }
+        }
+    }
+
+    private final class ChunkCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var merged: TopHits
+
+        init(limit: Int) {
+            merged = TopHits(limit: limit)
+        }
+
+        func merge(_ chunk: TopHits) {
+            lock.lock()
+            merged.merge(chunk)
+            lock.unlock()
+        }
+
+        func finish() -> TopHits {
+            lock.lock()
+            defer { lock.unlock() }
+            return merged
+        }
+    }
+
+    private static func searchChunk(
+        range: Range<Int>,
+        folders: ContiguousArray<Folder>,
+        query: [UInt8],
+        compact: [UInt8],
+        words: [[UInt8]],
+        boosts: [String: Int],
+        boostedFolders: Set<String>,
+        isCurrent: () -> Bool
+    ) -> TopHits {
+        var topHits = TopHits(limit: resultLimit)
+        var matcher = FuzzyMatcher()
+        for folderIndex in range {
+            if (folderIndex - range.lowerBound) & 255 == 0, !isCurrent() { return topHits }
+            let folder = folders[folderIndex]
+            let folderHasBoost = !boostedFolders.isEmpty && boostedFolders.contains(folder.path)
+            for (entryIndex, entry) in folder.entries.enumerated() {
+                let minTier = topHits.isFull && topHits.worstScore >= 7_000 ? 7_000 : 0
+                var score = matcher.score(
+                    query: query, compact: compact, name: entry.name, lowered: entry.lowered, minTier: minTier
+                )
+                if score == 0, minTier == 0, words.count > 1 {
+                    // Several words in an order the matcher has no tier for
+                    // ("notes meeting" for "meeting-notes.txt").
+                    let allPresent = entry.lowered.utf8.withContiguousStorageIfAvailable { name in
+                        words.allSatisfy { memmem(name.baseAddress, name.count, $0, $0.count) != nil }
+                    }
+                    if allPresent == true { score = 1_000 }
+                }
+                guard score > 0 else { continue }
+                if folderHasBoost, score < 10_000, let extra = boosts[folder.path + "/" + entry.name], extra > 0 {
+                    score += min(extra, 900)
+                }
+                let score32 = Int32(score)
+                let length = UInt16(min(entry.name.utf8.count, Int(UInt16.max)))
+                guard topHits.accepts(score: score32, depth: folder.depth, length: length) else { continue }
+                topHits.offer(Hit(
+                    score: score32, depth: folder.depth, length: length,
+                    folder: Int32(folderIndex), entry: Int32(entryIndex)
+                ))
+            }
+        }
+        return topHits
     }
 
     private func publish() {
@@ -555,7 +750,7 @@ private final class FileIndex: @unchecked Sendable {
     /// Identifies what a saved index describes. A file written for a different
     /// home folder, exclusion list or format is ignored.
     private var signature: String {
-        "3|\(Self.maxDepth)|\(root)|" + excluded.sorted().joined(separator: "\n")
+        "4|\(Self.maxDepth)|\(root)|" + excluded.sorted().joined(separator: "\n")
     }
 
     /// FSEvents numbers its events per volume and restarts the numbering if
@@ -568,7 +763,8 @@ private final class FileIndex: @unchecked Sendable {
     }
 
     /// Layout: magic, signature, event database id, event number, save time,
-    /// then each folder as path + entries. Strings are length-prefixed UTF-8.
+    /// then each folder as path (relative to `root`) + entries. Strings are
+    /// length-prefixed UTF-8.
     private func save() {
         guard let cacheURL else { return }
         var data = Data()
@@ -576,10 +772,11 @@ private final class FileIndex: @unchecked Sendable {
         func put<T: FixedWidthInteger>(_ value: T) {
             withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
         }
-        func put(_ string: String) {
+        func put<S: StringProtocol>(_ string: S) {
             put(UInt32(string.utf8.count))
             data.append(contentsOf: string.utf8)
         }
+        let rootPrefix = root == "/" ? "/" : root + "/"
         put(Self.magic)
         put(signature)
         put(eventDatabaseID)
@@ -587,7 +784,13 @@ private final class FileIndex: @unchecked Sendable {
         put(UInt64(Date().timeIntervalSince1970))
         put(UInt32(folders.count))
         for folder in folders.values {
-            put(folder.path)
+            if folder.path == root {
+                put("")
+            } else if folder.path.hasPrefix(rootPrefix) {
+                put(folder.path.dropFirst(rootPrefix.count))
+            } else {
+                put(folder.path)
+            }
             put(UInt32(folder.entries.count))
             for entry in folder.entries {
                 put(entry.name)
@@ -620,10 +823,21 @@ private final class FileIndex: @unchecked Sendable {
                   let savedAt = reader.integer(UInt64.self),
                   let folderCount = reader.integer(UInt32.self)
             else { return nil }
+            let rootPrefix = root == "/" ? "/" : root + "/"
             var result: [String: Folder] = [:]
             result.reserveCapacity(Int(folderCount))
             for _ in 0..<folderCount {
-                guard let path = reader.string(), let entryCount = reader.integer(UInt32.self) else { return nil }
+                guard let relativePath = reader.string(), let entryCount = reader.integer(UInt32.self) else {
+                    return nil
+                }
+                let path: String
+                if relativePath.isEmpty {
+                    path = root
+                } else if relativePath.hasPrefix("/") {
+                    path = relativePath
+                } else {
+                    path = rootPrefix + relativePath
+                }
                 var entries: [Entry] = []
                 entries.reserveCapacity(Int(entryCount))
                 for _ in 0..<entryCount {

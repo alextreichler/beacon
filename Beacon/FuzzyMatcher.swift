@@ -65,14 +65,16 @@ struct FuzzyMatcher {
         return best
     }
 
-    mutating func score(query: [UInt8], compact: [UInt8], name: String, lowered: String) -> Int {
+    mutating func score(
+        query: [UInt8], compact: [UInt8], name: String, lowered: String, minTier: Int = 0
+    ) -> Int {
         Self.withBytes(lowered) { lowered in
             Self.withBytes(name) { original in
                 // Case transitions ("QuickTime", "GitHub") are word starts too, but
                 // they can only be read off the original name when lowercasing kept
                 // every byte in place (true for everything but a few exotic letters).
                 let cased = original.count == lowered.count ? original : nil
-                return Self.score(query, compact, lowered, cased, &wordStarts)
+                return Self.score(query, compact, lowered, cased, &wordStarts, minTier: minTier)
             }
         }
     }
@@ -143,7 +145,8 @@ struct FuzzyMatcher {
     private static func score(
         _ query: [UInt8], _ compact: [UInt8],
         _ name: UnsafeBufferPointer<UInt8>, _ cased: UnsafeBufferPointer<UInt8>?,
-        _ wordStarts: inout [Int]
+        _ wordStarts: inout [Int],
+        minTier: Int = 0
     ) -> Int {
         let n = name.count, m = query.count
         let lengthPenalty = min(n, 99)          // shorter names win within a tier
@@ -166,6 +169,11 @@ struct FuzzyMatcher {
             }
         }
 
+        // Once the caller already has a full top-K of prefix / word-start hits
+        // (even maximal frecency boost cannot lift a <= 5,000 boundary match to
+        // 7,000), skip word-boundary backtracking and plain-substring fallback.
+        if minTier > 5_000 { return 0 }
+
         // Word-boundary match: every query character either starts a word or
         // continues the word the previous character matched in.
         wordStarts.removeAll(keepingCapacity: true)
@@ -174,6 +182,8 @@ struct FuzzyMatcher {
         where boundaryMatch(compact, 0, name, wordStarts, firstWord) {
             return 5_000 - min(firstWord * 20, 400) - lengthPenalty
         }
+
+        if minTier > 3_000 { return 0 }
 
         if substringAt >= 0 {
             return 3_000 - min(substringAt, 400) - lengthPenalty

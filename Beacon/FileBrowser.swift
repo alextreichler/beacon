@@ -72,23 +72,39 @@ final class FileBrowser {
     var onListingReady: (() -> Void)?
 
     private var listedKey: String?
-    private var pendingKey: String?
+    private var pending: PendingListing?
     private var listing = ContiguousArray<AppItem>()
     private var stats: [String: FileStat] = [:]
     private var matcher = FuzzyMatcher()
 
     /// How long the main thread waits for a listing before carrying on without it.
-    private static let patience: DispatchTimeInterval = .milliseconds(50)
+    private static let patience: DispatchTimeInterval = .milliseconds(6)
+
+    /// Common bundle / package extensions checked in O(1) before consulting LaunchServices.
+    nonisolated private static let packageExtensions: Set<String> = [
+        "app", "bundle", "framework", "plugin", "kext", "photoslibrary", "musiclibrary",
+        "tvlibrary", "xcodeproj", "xcworkspace", "xcassets", "playground", "rtfd", "pages",
+        "numbers", "key", "sparsebundle", "download", "logicx", "band", "fcpbundle",
+        "imovielibrary", "scptd", "prefpane", "qlgenerator", "saver", "component", "pkg", "mpkg",
+        "appex", "xpc", "mdimporter", "spotlightimporter", "safariextz", "action", "workflow",
+    ]
 
     /// True while a slow folder is still being read.
-    var isLoading: Bool { pendingKey != nil }
+    var isLoading: Bool { pending?.timedOut == true }
 
     /// Forget the cached folder, so the next query reads it fresh.
     func invalidate() {
         listedKey = nil
-        pendingKey = nil
+        pending = nil
         listing.removeAll()
         stats.removeAll()
+    }
+
+    /// Asynchronously pre-lists `~/` so the first bare-word keystroke needs no disk wait.
+    func prewarmHome() {
+        let directory = NSHomeDirectory() + "/"
+        guard listedKey != directory, pending?.key != directory else { return }
+        _ = startListing(directory: directory, includingHidden: false, key: directory)
     }
 
     /// What the listing learned about `path`, if it is in the listed folder.
@@ -104,38 +120,68 @@ final class FileBrowser {
         let showHidden = query.filter.hasPrefix(".")
         let key = query.directoryPath + (showHidden ? "\u{0}hidden" : "")
         if key != listedKey {
-            if key == pendingKey { return [] }   // already being read
-            let box = ListingBox()
-            let done = DispatchSemaphore(value: 0)
-            let directory = query.directoryPath
-            pendingKey = key
-            DispatchQueue.global(qos: .userInitiated).async {
-                box.set(Self.list(directory, includingHidden: showHidden))
-                done.signal()
-                RunLoop.main.perform(inModes: [.common]) {
-                    MainActor.assumeIsolated { self.finish(key, box) }
-                }
+            if let current = pending, current.key == key, current.timedOut {
+                return []   // already timed out and still being read
             }
-            guard done.wait(timeout: .now() + Self.patience) == .success, let result = box.value else { return [] }
+            let active = startListing(directory: query.directoryPath, includingHidden: showHidden, key: key)
+            guard active.group.wait(timeout: .now() + Self.patience) == .success,
+                  let result = active.box.value else {
+                active.timedOut = true
+                return []
+            }
             adopt(result, key: key)
         }
         if query.filter.isEmpty { return Array(listing.prefix(limit)) }
         return matcher.search(query.filter, in: listing, limit: limit)
     }
 
+    private func startListing(directory: String, includingHidden: Bool, key: String) -> PendingListing {
+        if let current = pending, current.key == key {
+            return current
+        }
+        let box = ListingBox()
+        let group = DispatchGroup()
+        group.enter()
+        let active = PendingListing(key: key, box: box, group: group)
+        pending = active
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.set(Self.list(directory, includingHidden: includingHidden))
+            group.leave()
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated { self.finish(active) }
+            }
+        }
+        return active
+    }
+
     private func adopt(_ result: Listing, key: String) {
         listing = result.items
         stats = result.stats
         listedKey = key
-        pendingKey = nil
+        pending = nil
     }
 
     /// The background read has finished. Nothing to do if `entries` already
     /// took the result, or the user has moved on to another folder.
-    private func finish(_ key: String, _ box: ListingBox) {
-        guard pendingKey == key, let result = box.value else { return }
-        adopt(result, key: key)
-        onListingReady?()
+    private func finish(_ completed: PendingListing) {
+        guard pending === completed, let result = completed.box.value else { return }
+        let shouldNotify = completed.timedOut
+        adopt(result, key: completed.key)
+        if shouldNotify { onListingReady?() }
+    }
+
+    @MainActor
+    private final class PendingListing {
+        let key: String
+        let box: ListingBox
+        let group: DispatchGroup
+        var timedOut = false
+
+        init(key: String, box: ListingBox, group: DispatchGroup) {
+            self.key = key
+            self.box = box
+            self.group = group
+        }
     }
 
     private struct Listing: Sendable {
@@ -190,10 +236,9 @@ final class FileBrowser {
                 var target = Darwin.stat()
                 if fstatat(descriptor, name, &target, 0) == 0, target.st_mode & S_IFMT == S_IFDIR {
                     let resolved = (path as NSString).resolvingSymlinksInPath
-                    isFolder = !((resolved as NSString).lastPathComponent.contains(".")
-                        && NSWorkspace.shared.isFilePackage(atPath: resolved))
+                    isFolder = !isPackageDirectory(name: (resolved as NSString).lastPathComponent, path: resolved)
                 }
-            } else if isFolder, name.contains("."), NSWorkspace.shared.isFilePackage(atPath: path) {
+            } else if isFolder, isPackageDirectory(name: name, path: path) {
                 isFolder = false
             }
 
@@ -213,6 +258,19 @@ final class FileBrowser {
         }
         return result
     }
+
+    /// Checks a static set of common bundle extensions first and skips hidden
+    /// dot-directories with no extension (`.git`, `.config`), falling back to
+    /// `NSWorkspace` only for uncommon extensions.
+    nonisolated private static func isPackageDirectory(name: String, path: String) -> Bool {
+        guard let dot = name.lastIndex(of: "."),
+              dot > name.startIndex,
+              name.index(after: dot) < name.endIndex
+        else { return false }
+        let ext = name[name.index(after: dot)...].lowercased()
+        if packageExtensions.contains(ext) { return true }
+        return NSWorkspace.shared.isFilePackage(atPath: path)
+    }
 }
 
 /// What the launcher shows about one file or folder besides its name: when it
@@ -226,7 +284,7 @@ struct FileDetail {
     let summary: String
     let category: Category
 
-    init(path: String, stat known: FileStat? = nil) {
+    init(path: String, stat known: FileStat? = nil, currentYear: Int32? = nil, includeSummary: Bool = true) {
         var fileStat = known
         if fileStat == nil {
             var info = Darwin.stat()
@@ -239,17 +297,19 @@ struct FileDetail {
             category = .plain
             return
         }
-        var text = Self.dateString(fileStat.modified)
+        var text = includeSummary ? Self.dateString(fileStat.modified, currentYear: currentYear ?? Self.currentYear()) : ""
         switch fileStat.mode & S_IFMT {
         case S_IFDIR:
             category = .folder
         case S_IFLNK:
             category = .symlink
-            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
+            if includeSummary, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
                 text += " → " + target
             }
         default:
-            text += " · " + Self.humanSize(fileStat.size)
+            if includeSummary {
+                text += " · " + Self.humanSize(fileStat.size)
+            }
             let fileExtension = (path as NSString).pathExtension.lowercased()
             if Self.imageExtensions.contains(fileExtension) {
                 category = .image
@@ -289,16 +349,23 @@ struct FileDetail {
 
     private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
+    /// Current `tm_year` (years since 1900), cached once per listing/render turn.
+    static func currentYear() -> Int32 {
+        var now = time(nil)
+        var today = tm()
+        localtime_r(&now, &today)
+        return today.tm_year
+    }
+
     /// Time of day for this year's files, the year for older ones. Done with
     /// the C calendar functions: a DateFormatter is far too heavy to set up
     /// for every row that scrolls past.
-    private static func dateString(_ seconds: Int) -> String {
-        var moment = time_t(seconds), now = time(nil)
-        var parts = tm(), today = tm()
+    private static func dateString(_ seconds: Int, currentYear: Int32) -> String {
+        var moment = time_t(seconds)
+        var parts = tm()
         localtime_r(&moment, &parts)
-        localtime_r(&now, &today)
         let day = "\(parts.tm_mday) \(months[Int(parts.tm_mon) % 12])"
-        if parts.tm_year != today.tm_year { return "\(day) \(Int(parts.tm_year) + 1900)" }
+        if parts.tm_year != currentYear { return "\(day) \(Int(parts.tm_year) + 1900)" }
         let minute = parts.tm_min < 10 ? "0\(parts.tm_min)" : "\(parts.tm_min)"
         let hour = parts.tm_hour < 10 ? "0\(parts.tm_hour)" : "\(parts.tm_hour)"
         return "\(day) \(hour):\(minute)"

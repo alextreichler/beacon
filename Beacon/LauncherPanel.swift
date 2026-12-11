@@ -114,6 +114,10 @@ final class LauncherPanelController: NSObject {
     /// The current query read as a location on disk; nil when the field is empty.
     private var browseQuery: BrowseQuery?
     private var results: [AppItem] = []
+    /// Pre-computed `lstat` metadata for the current `FileSearch` additions.
+    private var searchStats: [String: FileStat] = [:]
+    /// Cached calendar year for the current render turn, avoiding per-row timezone lookups.
+    private var renderYear: Int32 = FileDetail.currentYear()
     /// The answer, when the query is a sum; it is shown as the first row.
     private var calculation: Calculator.Result?
     /// Extra points for apps opened often and recently; read when the panel opens.
@@ -151,7 +155,9 @@ final class LauncherPanelController: NSObject {
         icons.onLoad = { [weak self] path, image in self?.showIcon(image, forPath: path) }
         panel.onKeyDown = { [weak self] event in self?.handleShortcut(event) ?? false }
         panel.previewDataSource = self
-        fileSearch.onResults = { [weak self] text, items in self?.addSearchResults(items, for: text) }
+        fileSearch.onResults = { [weak self] text, items, stats in
+            self?.addSearchResults(items, stats: stats, for: text)
+        }
         fileSearch.onIndexingChange = { [weak self] in
             // The index has just become complete: search again for what is typed.
             guard let self else { return }
@@ -174,6 +180,13 @@ final class LauncherPanelController: NSObject {
             self, selector: #selector(listScrolled),
             name: NSView.boundsDidChangeNotification, object: scrollView.contentView
         )
+        prewarm()
+    }
+
+    /// Warms the `~/` directory cache and icons for `Recents` off the main path.
+    func prewarm() {
+        browser.prewarmHome()
+        icons.prewarm(paths: Recents.items(apps: indexer.apps).map(\.bundlePath))
     }
 
     /// The list of excluded folders in Settings changed.
@@ -244,8 +257,12 @@ final class LauncherPanelController: NSObject {
         anchorWidth = min(Layout.width, visible.width - 40)
         anchor = NSPoint(x: visible.midX - anchorWidth / 2, y: visible.maxY - visible.height * 0.25)
         browser.invalidate()   // folders may have changed since the last time
+        if BrowseQuery(query)?.namesFolder != true {
+            browser.prewarmHome()
+        }
         commands.invalidate()
         boosts = Frecency.boosts()
+        renderYear = FileDetail.currentYear()
         refreshBorder()   // macOS may have switched between light and dark
         setQuery(query)
         panel.makeKeyAndOrderFront(nil)
@@ -260,6 +277,7 @@ final class LauncherPanelController: NSObject {
         isHiding = true
         refocusWhenListed = false
         fileSearch.cancel()
+        icons.cancelPending()
         closePreview()
         hideShortcutSheet()
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(showHint), object: nil)
@@ -298,6 +316,8 @@ final class LauncherPanelController: NSObject {
     private func updateResults() {
         let query = searchField.stringValue
         fileSearch.cancel()   // whatever was being searched for is out of date now
+        searchStats.removeAll(keepingCapacity: true)
+        renderYear = FileDetail.currentYear()
         selectionMovedByUser = false
         commandQuery = CommandQuery(query)
         calculation = commandQuery == nil ? Calculator.evaluate(query) : nil
@@ -389,12 +409,15 @@ final class LauncherPanelController: NSObject {
     /// File-search matches have arrived. They go under the rows already
     /// showing, so nothing the user is looking at moves, and only if the field
     /// still holds the text they were searched for.
-    private func addSearchResults(_ items: [AppItem], for text: String) {
+    private func addSearchResults(_ items: [AppItem], stats: [String: FileStat], for text: String) {
         guard panel.isVisible, commandQuery == nil, let browseQuery, !browseQuery.namesFolder,
               searchField.stringValue.trimmingCharacters(in: .whitespaces) == text else { return }
         let showing = Set(results.map(\.bundlePath))
         let additions = items.filter { !showing.contains($0.bundlePath) }
         guard !additions.isEmpty else { return }
+
+        for (path, stat) in stats { searchStats[path] = stat }
+        renderYear = FileDetail.currentYear()
 
         let selected = tableView.selectedRow
         results += additions
@@ -1231,11 +1254,15 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
         case .app:
             subtitle = (item.bundlePath as NSString).abbreviatingWithTildeInPath
         case .file, .folder:
-            let detail = FileDetail(path: item.bundlePath, stat: browser.stat(forPath: item.bundlePath))
+            let elsewhere = isElsewhere(item)
+            let knownStat = browser.stat(forPath: item.bundlePath) ?? searchStats[item.bundlePath]
+            let detail = FileDetail(
+                path: item.bundlePath, stat: knownStat, currentYear: renderYear, includeSummary: !elsewhere
+            )
             if item.kind == .folder { title += "/" }
             // A recent file or a search match can be anywhere, so say where;
             // inside a folder listing the location is already in the search field.
-            subtitle = isElsewhere(item)
+            subtitle = elsewhere
                 ? ((item.bundlePath as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
                 : detail.summary
             nameColor = colors.color(for: detail.category)
@@ -1433,7 +1460,7 @@ private final class ResultCellView: NSTableCellView {
 /// blow the keystroke budget, so rows appear at once and icons fill in a
 /// moment later.
 ///
-/// Requests are served newest first, two at a time, and a request whose row
+/// Requests are served newest first, four at a time, and a request whose row
 /// has scrolled out of sight by the time its turn comes is dropped. Flicking
 /// through a long folder therefore loads the icons where the list stops, not
 /// every icon it passed on the way.
@@ -1444,12 +1471,17 @@ private final class IconLoader {
     /// Asked just before a load starts: is this path still worth loading?
     var isWanted: ((String) -> Bool)?
 
+    private struct Request {
+        let path: String
+        let force: Bool
+    }
+
     private let cache = NSCache<NSString, NSImage>()
     private var requested = Set<String>()
     /// Waiting requests; the last one is the most recent.
-    private var waiting: [String] = []
+    private var waiting: [Request] = []
     private var running = 0
-    private static let maxRunning = 2
+    private static let maxRunning = 4
 
     init() {
         cache.countLimit = 256   // plenty for what is visible; bounds memory
@@ -1478,15 +1510,29 @@ private final class IconLoader {
         return image
     }
 
-    func load(path: String) {
-        guard requested.insert(path).inserted else { return }
-        waiting.append(path)
+    func load(path: String, force: Bool = false) {
+        guard cachedIcon(forPath: path) == nil, requested.insert(path).inserted else { return }
+        waiting.append(Request(path: path, force: force))
         startNext()
     }
 
+    /// Pre-loads icons in order so they are already cached when first shown.
+    func prewarm(paths: [String]) {
+        for path in paths.reversed() {
+            load(path: path, force: true)
+        }
+    }
+
+    /// Drops unstarted requests when the panel hides so stale rows do no work.
+    func cancelPending() {
+        for request in waiting { requested.remove(request.path) }
+        waiting.removeAll()
+    }
+
     private func startNext() {
-        while running < Self.maxRunning, let path = waiting.popLast() {
-            guard isWanted?(path) ?? true else {
+        while running < Self.maxRunning, let request = waiting.popLast() {
+            let path = request.path
+            if !request.force, !(isWanted?(path) ?? true) {
                 requested.remove(path)   // asked for again if the row comes back
                 continue
             }

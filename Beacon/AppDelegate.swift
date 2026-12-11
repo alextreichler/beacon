@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         indexer.onChange = { [weak self] in self?.launcher.indexDidChange() }
         indexer.start()
+        launcher.prewarm()
 
         if !registerHotkey(Preferences.hotkey) {
             NSLog("Beacon: could not register the hotkey %@; choose another in Settings", Preferences.hotkey.displayString)
