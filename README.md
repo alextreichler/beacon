@@ -18,6 +18,7 @@
 - **Spotlight-Free File Index & Browser** — Built-in home-folder index plus shell-style path navigation (`Documents/`, `/usr/local`), Quick Look (`Space` / `⌘Y`), and drag-and-drop.
 - **App & Window Actions** — Switch windows (`focus` / `win`), close windows (`close`), quit apps (`quit`), or run system commands (`clip`, `dark`, `caffeinate`, `eject`, `lock`, `uuid`, `ip`).
 - **Calculator, Units & Web Bangs** — Evaluate math, bitwise, percentages, byte sizes (`512mb - 128mb`), and unit conversions (`72f to c`, `10km to mi`), or jump to URLs (`localhost:3000`) and bangs (`g`, `ddg`, `gh`).
+- **Local & OpenAI-Compatible Ask AI** — Type `ai <question>` (with optional `@clip` clipboard context) to stream answers and code blocks from your `llama.cpp`, Ollama, LM Studio, or OpenAI-compatible server into a themed floating window.
 - **Themes** — System Light/Dark, Catppuccin, Dracula, Nord, and Gruvbox.
 
 ## Install
@@ -56,6 +57,25 @@ Type a command and keep typing to filter (`focus agy`, `quit saf`, `clip invoice
 | `uuid` / `ip` | Copy a generated UUIDv4 or active local IP address |
 | `trash` / `emptytrash` | Browse `~/.Trash/` or empty the Trash |
 | `lock` / `sleep` / `screensaver` | Lock screen, sleep Mac, or start screen saver |
+| `ai` / `ai <question>` | Open a floating LLM answer window (`@clip` attaches latest clipboard text) |
+
+## Ask AI
+
+Point **Settings → AI** at any local (`llama-server`, Ollama, LM Studio, vLLM) or OpenAI-compatible (`/v1/chat/completions`) endpoint:
+
+- **Server URL** — Base host such as `http://my-server.local:9931` or `http://localhost:11434` (trailing `/v1` is normalized automatically).
+- **API Key** *(optional)* — Stored in the macOS Keychain and sent as `Authorization: Bearer`.
+- **Model** *(optional)* — Leave blank for single-model servers like `llama-server`, or click **Test Connection** to fetch available model IDs from `/v1/models`.
+- **Clipboard Context** — Include `@clip` in `ai explain @clip`, or choose the second **Ask AI with Clipboard** (`⌘2`) row when text is on your clipboard.
+
+| Chat Window Key | Action |
+| --- | --- |
+| `↩` / `⇧↩` | Send follow-up / insert newline |
+| `⇧⌘K` | Copy latest fenced code block |
+| `⇧⌘C` | Copy full Markdown transcript |
+| `⌃⌘T` | Pin / unpin always-on-top (unpinning shows Beacon in the Dock) |
+| `⌘,` | Open **Settings → AI** |
+| `⎋` / `⌘W` | Stop streaming or close window |
 
 ## Shortcuts
 
