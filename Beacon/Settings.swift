@@ -98,6 +98,19 @@ enum DoubleTapKey: String, CaseIterable {
     }
 }
 
+/// Which display the launcher opens on.
+enum LauncherScreen: String, CaseIterable {
+    case mouse, activeWindow, primary
+
+    var title: String {
+        switch self {
+        case .mouse: "Screen with mouse"
+        case .activeWindow: "Screen with active window"
+        case .primary: "Primary display"
+        }
+    }
+}
+
 /// The user's choices, kept in `UserDefaults`.
 @MainActor
 enum Preferences {
@@ -167,6 +180,11 @@ enum Preferences {
         get { defaults.string(forKey: "doubleTapKey").flatMap(DoubleTapKey.init(rawValue:)) ?? .command }
         set { defaults.set(newValue.rawValue, forKey: "doubleTapKey") }
     }
+
+    static var launcherScreen: LauncherScreen {
+        get { defaults.string(forKey: "launcherScreen").flatMap(LauncherScreen.init(rawValue:)) ?? .mouse }
+        set { defaults.set(newValue.rawValue, forKey: "launcherScreen") }
+    }
 }
 
 /// The launcher's keys, for the reference list in Settings and the hover
@@ -189,6 +207,7 @@ enum KeyBindings {
         ("⌃W  ⌃U  ⌃K", "Delete word / to start / to end"),
         ("⌃A", "Select all"),
         ("⌃N  ⌃P", "Next / previous result"),
+        ("⌥↑  ⌥↓", "Previous / next query in history"),
         ("⎋", "Close the preview or the launcher"),
         ("quit …  forcequit …", "List running apps; ↩ quits one"),
         ("close …", "List open windows; ↩ closes one"),
@@ -389,6 +408,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let recorder = NSButton(title: "", target: nil, action: nil)
     private let doubleTapPopup = NSPopUpButton()
     private let shortcutStatus = NSTextField(wrappingLabelWithString: "")
+    private let screenPopup = NSPopUpButton()
     private let terminalPopup = NSPopUpButton()
     private let loginCheckbox = NSButton(checkboxWithTitle: "Open Beacon at login", target: nil, action: nil)
     private let generalStatus = NSTextField(wrappingLabelWithString: "")
@@ -419,6 +439,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         setStatus(shortcutStatus, doubleTapActive || Preferences.doubleTap == .off ? "" : Self.accessibilityHelp)
         loginCheckbox.state = SMAppService.mainApp.status == .enabled ? .on : .off
         hintsCheckbox.state = Preferences.showHints ? .on : .off
+        screenPopup.selectItem(at: LauncherScreen.allCases.firstIndex(of: Preferences.launcherScreen) ?? 0)
         setStatus(generalStatus, "")
         rebuildTerminalMenu()
         rebuildExcludedList()
@@ -644,6 +665,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         setStatus(shortcutStatus, active || choice == .off ? "" : Self.accessibilityHelp)
     }
 
+    // MARK: Launcher screen
+
+    @objc private func screenChanged() {
+        let index = screenPopup.indexOfSelectedItem
+        guard LauncherScreen.allCases.indices.contains(index) else { return }
+        Preferences.launcherScreen = LauncherScreen.allCases[index]
+    }
+
     // MARK: Terminal
 
     /// Lists the installed terminals, the current choice if it is some other
@@ -735,6 +764,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         doubleTapPopup.addItems(withTitles: DoubleTapKey.allCases.map(\.title))
         doubleTapPopup.target = self
         doubleTapPopup.action = #selector(doubleTapChanged)
+        screenPopup.addItems(withTitles: LauncherScreen.allCases.map(\.title))
+        screenPopup.target = self
+        screenPopup.action = #selector(screenChanged)
         terminalPopup.target = self
         terminalPopup.action = #selector(terminalChanged)
         loginCheckbox.target = self
@@ -763,6 +795,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         bindingsHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         panes = [
             pane("General", grid([
+                [label("Show launcher on:"), screenPopup],
+                [NSGridCell.emptyContentView, note("Which display Beacon opens on when you have more than one.")],
                 [label("Terminal:"), terminalPopup],
                 [NSGridCell.emptyContentView, note("Where ⌘T in the launcher opens the selected folder.")],
                 [NSGridCell.emptyContentView, loginCheckbox],

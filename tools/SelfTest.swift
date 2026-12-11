@@ -236,11 +236,17 @@ enum SelfTest {
 
         type("~")
         check(!rows().isEmpty, "'~' lists the home folder (\(rows().count) rows shown)")
+        check(subtitles().first?.hasPrefix("~/ · ") == false,
+              "explicit folder browse does not prefix '~/ · ': \(subtitles().first ?? "")")
         clear()
 
         // --- no prefix means relative to home
         type("Docu")
         check(rows().contains("Documents/"), "a bare word also finds home entries: \(rows())")
+        if let docRow = rows().firstIndex(of: "Documents/") {
+            check(subtitles()[docRow].hasPrefix("~/ · "),
+                  "direct ~/ item in bare-word search prefixes subtitle with '~/ · ': \(subtitles()[docRow])")
+        }
         clear()
         let relative = BrowseQuery("Projects/be")
         check(relative?.directoryPath == NSHomeDirectory() + "/Projects/" && relative?.filter == "be",
@@ -473,6 +479,69 @@ enum SelfTest {
         check(panel.childWindows?.contains { $0.isVisible } != true, "leaving the icon hides it")
         clear()
 
+        // --- status messages, mode icon, running dot, query history & screen setting
+        let emptyDir = root + "/EmptyDir"
+        try? fm.createDirectory(atPath: emptyDir, withIntermediateDirectories: true)
+        type(emptyDir + "/")
+        check(rows().isEmpty && status == "Empty folder",
+              "empty existing folder reports 'Empty folder' status: '\(status)'")
+        let searchIconView = find(NSImageView.self, in: panel.contentView!) { $0.identifier?.rawValue == "searchIcon" }
+        check(searchIconView?.contentTintColor == Preferences.theme.colors.folder,
+              "folder browse mode tints the search icon with folder colour")
+        type("zzz")
+        check(rows().isEmpty && status == "No matches",
+              "unmatched filter inside folder reports 'No matches': '\(status)'")
+        clear()
+        type(root + "/DoesNotExist/")
+        check(rows().isEmpty && status == "No matches",
+              "missing folder reports 'No matches': '\(status)'")
+        clear()
+        type("zzzzbeaconnomatch99999")
+        check(rows().isEmpty && status.hasSuffix("No matches"),
+              "bare-word query with 0 rows reports 'No matches': '\(status)'")
+        check(searchIconView?.contentTintColor == Preferences.theme.colors.secondaryText,
+              "default search mode restores secondaryText tint on the search icon")
+        clear()
+
+        type("finder")
+        check(hasRunningDot(row: 0), "running app (Finder) displays the running indicator dot")
+        clear()
+        type("1920*1080")
+        check(!hasRunningDot(row: 0), "non-app rows hide the running indicator dot")
+        clear()
+
+        type("history-first")
+        key(.escape)
+        launcher.show()
+        type("history-second")
+        key(.escape)
+        launcher.show()
+        type("draft")
+        option(.up)
+        check(text == "history-second", "Option-Up recalls the most recent query: '\(text)'")
+        option(.up)
+        check(text == "history-first", "second Option-Up steps further back in history: '\(text)'")
+        option(.down)
+        check(text == "history-second", "Option-Down steps forward in history: '\(text)'")
+        option(.down)
+        check(text == "draft", "Option-Down past newest history restores the draft: '\(text)'")
+        clear()
+
+        let savedScreen = UserDefaults.standard.string(forKey: "launcherScreen")
+        defer {
+            if let savedScreen {
+                UserDefaults.standard.set(savedScreen, forKey: "launcherScreen")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "launcherScreen")
+            }
+        }
+        for mode in LauncherScreen.allCases {
+            Preferences.launcherScreen = mode
+            launcher.hide(); launcher.show()
+            check(Preferences.launcherScreen == mode && launcher.isVisible,
+                  "launcher opens cleanly under '\(mode.title)' placement")
+        }
+
         // --- dismissing
         type("abc")
         key(.escape)
@@ -590,6 +659,18 @@ enum SelfTest {
     private static func key(_ key: Key) {
         send(key.characters, plain: key.characters, code: key.code,
              flags: key.isArrow ? [.function, .numericPad] : [])
+    }
+
+    private static func hasRunningDot(row: Int) -> Bool {
+        guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView,
+              let dot = find(NSBox.self, in: cell, where: { $0.identifier?.rawValue == "runningDot" })
+        else { return false }
+        return !dot.isHidden
+    }
+
+    private static func option(_ key: Key) {
+        send(key.characters, plain: key.characters, code: key.code,
+             flags: key.isArrow ? [.option, .function, .numericPad] : .option)
     }
 
     private static func control(_ letter: Character) {

@@ -75,6 +75,8 @@ final class FileBrowser {
     private var pending: PendingListing?
     private var listing = ContiguousArray<AppItem>()
     private var stats: [String: FileStat] = [:]
+    /// True when the last adopted folder opened cleanly via `opendir`.
+    private(set) var directoryExists = false
     private var matcher = FuzzyMatcher()
 
     /// How long the main thread waits for a listing before carrying on without it.
@@ -98,6 +100,7 @@ final class FileBrowser {
         pending = nil
         listing.removeAll()
         stats.removeAll()
+        directoryExists = false
     }
 
     /// Asynchronously pre-lists `~/` so the first bare-word keystroke needs no disk wait.
@@ -157,6 +160,7 @@ final class FileBrowser {
     private func adopt(_ result: Listing, key: String) {
         listing = result.items
         stats = result.stats
+        directoryExists = result.exists
         listedKey = key
         pending = nil
     }
@@ -187,6 +191,7 @@ final class FileBrowser {
     private struct Listing: Sendable {
         var items = ContiguousArray<AppItem>()
         var stats: [String: FileStat] = [:]
+        var exists = false
     }
 
     /// Carries a listing from the background thread to the main one.
@@ -216,6 +221,7 @@ final class FileBrowser {
         // Desktop, Documents or Downloads makes macOS ask for permission once.
         guard let dir = opendir(directory) else { return result }
         defer { closedir(dir) }
+        result.exists = true
         let descriptor = dirfd(dir)
 
         while let entry = readdir(dir) {

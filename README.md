@@ -20,10 +20,11 @@ Requires macOS 14 or later.
 
 The launcher behaves like a shell that starts in your home folder:
 
-- A bare word (`doc`) shows matching apps first, then matching files and folders in `~`, then files with that name anywhere in your home folder.
+- A bare word (`doc`) shows matching apps first, then matching files and folders in `~` (prefixed with `~/ · `), then files with that name anywhere in your home folder. Running apps carry a subtle dot under their icon.
 - Anything with a slash is a path: `Documents/inv` is relative to `~`, while `/usr/lo` and `~/Documents/` are absolute.
 - Keep typing to filter the current folder. Start the name with `.` to include hidden files.
 - A folder lists its most recently modified entries first.
+- The search-bar icon reflects the active mode (magnifying glass for search, folder when browsing a path, terminal for commands, equals for sums), and the status note beside it reports item counts, empty folders, loading folders and unmatched queries.
 - File search uses Beacon's own index of file names in your home folder and does not depend on Spotlight. The index is built in the background the first time Beacon runs (the search field says "Indexing files…" until it is complete), saved, and from then on loaded at launch and brought up to date with whatever changed in between. Matches from other folders show which folder they are in.
 - The letters that matched are drawn heavier in each row.
 - When there are more rows than fit, the search field shows how many and the list scrolls.
@@ -43,6 +44,7 @@ The launcher behaves like a shell that starts in your home folder:
 | **Command + Delete** | Move the selected file or folder to the Trash (see below) |
 | **Command + T** | Open the selected folder (or the item's folder) in your terminal app |
 | **Command + O** or right-click | Show all actions, including **Open With** |
+| **Option + Up / Down** | Cycle through your last 20 queries in this session |
 | **Escape** | Close the preview, or dismiss the launcher |
 
 Space only triggers Quick Look when the field is empty or ends in a slash, so it can still be typed in a name.
@@ -106,6 +108,7 @@ The search field accepts terminal-style keys:
 Choose **Settings…** from the menu bar icon. Sections are listed on the left:
 
 - **General**
+  - **Show launcher on:** Screen with mouse, Screen with active window, or Primary display.
   - **Terminal:** the app Command + T opens folders in. Installed terminals are listed; **Choose…** picks any other app.
   - **Open Beacon at login:** adds or removes Beacon as a login item.
 - **Shortcuts**
