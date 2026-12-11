@@ -115,13 +115,16 @@ private func hotKeyEventHandler(
 final class ModifierDoubleTap {
     private let modifier: NSEvent.ModifierFlags
     private let action: () -> Void
-    private var monitors: [Any] = []
+    private var flagMonitors: [Any] = []
+    private var cancelMonitors: [Any] = []
+    private var cancelExpiry: DispatchWorkItem?
 
     /// Longest a tap may be held, and longest pause between the two taps.
     private static let maxHold: TimeInterval = 0.25
     private static let maxGap: TimeInterval = 0.35
     /// Caps Lock is left out so it being on does not disable the gesture.
     private static let modifierKeys: NSEvent.ModifierFlags = [.command, .option, .control, .shift, .function]
+    private static let cancelMask: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
 
     private var held: NSEvent.ModifierFlags = []
     private var pressedAt: TimeInterval?    // when the modifier went down on its own
@@ -137,31 +140,58 @@ final class ModifierDoubleTap {
     /// Privacy & Security > Accessibility, then relaunch.
     @discardableResult
     func start() -> Bool {
-        guard monitors.isEmpty else { return true }
+        guard flagMonitors.isEmpty else { return true }
         // The key is the value of kAXTrustedCheckOptionPrompt, spelled out because
         // that C global is not concurrency-safe to reference from Swift 6.
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         guard AXIsProcessTrustedWithOptions(options) else { return false }
 
-        // Any key or click between the taps cancels the gesture.
-        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-        // The global monitor sees events going to other apps; the local one sees
-        // events going to Beacon itself (the open launcher), which the global one
-        // never reports. Both only observe; nothing is swallowed.
-        let global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+        // At rest, only listen for modifier flag changes so normal typing and
+        // mouse clicks across macOS never wake Beacon. Key/mouse cancellation
+        // monitors are attached only during the brief double-tap window.
+        let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.observe(event)
         }
-        let local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+        let local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             self?.observe(event)
             return event
         }
-        monitors = [global, local].compactMap { $0 }
+        flagMonitors = [global, local].compactMap { $0 }
         return true
     }
 
     func stop() {
-        monitors.forEach(NSEvent.removeMonitor)
-        monitors = []
+        reset()
+        flagMonitors.forEach(NSEvent.removeMonitor)
+        flagMonitors = []
+    }
+
+    private func armCancelMonitors(timeout: TimeInterval) {
+        if cancelMonitors.isEmpty {
+            let global = NSEvent.addGlobalMonitorForEvents(matching: Self.cancelMask) { [weak self] _ in
+                self?.reset()
+            }
+            let local = NSEvent.addLocalMonitorForEvents(matching: Self.cancelMask) { [weak self] event in
+                self?.reset()
+                return event
+            }
+            cancelMonitors = [global, local].compactMap { $0 }
+        }
+        cancelExpiry?.cancel()
+        let expiry = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.reset() }
+        }
+        cancelExpiry = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: expiry)
+    }
+
+    private func disarmCancelMonitors() {
+        cancelExpiry?.cancel()
+        cancelExpiry = nil
+        if !cancelMonitors.isEmpty {
+            cancelMonitors.forEach(NSEvent.removeMonitor)
+            cancelMonitors = []
+        }
     }
 
     private func observe(_ event: NSEvent) {
@@ -174,17 +204,19 @@ final class ModifierDoubleTap {
 
         if held == modifier, previous.isEmpty {
             pressedAt = event.timestamp
+            armCancelMonitors(timeout: Self.maxHold + Self.maxGap + 0.05)
         } else if held.isEmpty, let pressed = pressedAt {
             pressedAt = nil
             guard event.timestamp - pressed <= Self.maxHold else {
-                lastTapAt = nil   // held too long: that was a modifier, not a tap
+                reset()   // held too long: that was a modifier, not a tap
                 return
             }
             if let last = lastTapAt, pressed - last <= Self.maxGap {
-                lastTapAt = nil
+                reset()
                 action()
             } else {
                 lastTapAt = event.timestamp
+                armCancelMonitors(timeout: Self.maxGap + 0.05)
             }
         } else {
             reset()   // another modifier joined in
@@ -194,5 +226,6 @@ final class ModifierDoubleTap {
     private func reset() {
         pressedAt = nil
         lastTapAt = nil
+        disarmCancelMonitors()
     }
 }

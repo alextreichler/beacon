@@ -268,7 +268,7 @@ final class FileBrowser {
     /// Checks a static set of common bundle extensions first and skips hidden
     /// dot-directories with no extension (`.git`, `.config`), falling back to
     /// `NSWorkspace` only for uncommon extensions.
-    nonisolated private static func isPackageDirectory(name: String, path: String) -> Bool {
+    nonisolated static func isPackageDirectory(name: String, path: String) -> Bool {
         guard let dot = name.lastIndex(of: "."),
               dot > name.startIndex,
               name.index(after: dot) < name.endIndex

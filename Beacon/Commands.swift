@@ -473,84 +473,123 @@ final class CommandProvider {
         let applications = regularApplications.map {
             (pid: $0.processIdentifier, name: $0.localizedName ?? "App", path: $0.bundleURL?.path ?? "")
         }
-        let processIDs = applications.map(\.pid)
+        guard !applications.isEmpty else { return }
         let expected = generation
         let requireCloseButton = (mode == .close)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let gathered = WindowLists(count: processIDs.count)
-            DispatchQueue.concurrentPerform(iterations: processIDs.count) { index in
-                gathered.set(
-                    Self.openWindows(of: processIDs[index], requireCloseButton: requireCloseButton),
-                    at: index
-                )
-            }
+        let gathered = WindowLists(count: applications.count)
+
+        let publishSnapshot: @Sendable ([[WindowInfo]]) -> Void = { [weak self] lists in
             RunLoop.main.perform(inModes: [.common]) {
                 MainActor.assumeIsolated {
-                    guard self.generation == expected, self.listedVerb == mode.verb else { return }
-                    for (application, windows) in zip(applications, gathered.lists) {
-                        for window in windows {
-                            let title = window.title.isEmpty ? "\(application.name) window" : window.title
-                            switch mode {
-                            case .close:
-                                guard let closeButton = window.closeButton else { continue }
-                                // Pressing the red button, exactly as a click would: the app
-                                // can still ask about unsaved changes.
-                                self.add(
-                                    title,
-                                    iconPath: application.path,
-                                    alternates: [application.name],
-                                    CommandTarget(subtitle: "\(application.name) — close window", actionTitle: "Close Window") {
-                                        AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
-                                    }
-                                )
-                            case .focus:
-                                let pid = application.pid
-                                let targetWindow = window.window
-                                self.add(
-                                    title,
-                                    iconPath: application.path,
-                                    alternates: [application.name],
-                                    CommandTarget(
-                                        subtitle: "\(application.name) — switch to window",
-                                        actionTitle: "Switch to Window",
-                                        keepsOpen: false
-                                    ) {
-                                        if (Self.attribute(targetWindow, kAXMinimizedAttribute) as? Bool) == true {
-                                            AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                                        }
-                                        AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
-                                        AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
-                                        NSRunningApplication(processIdentifier: pid)?.activate()
-                                    }
-                                )
-                            }
-                        }
-                    }
+                    guard let self, self.generation == expected, self.listedVerb == mode.verb else { return }
+                    self.rebuildWindowRows(applications: applications, lists: lists, mode: mode)
                     self.onUpdate?()
+                }
+            }
+        }
+
+        for (index, app) in applications.enumerated() {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let windows = Self.openWindows(of: app.pid, requireCloseButton: requireCloseButton)
+                if let snapshot = gathered.record(windows, at: index) {
+                    publishSnapshot(snapshot)
+                }
+            }
+        }
+
+        // Publish responsive apps after 15ms so one slow/hung app (up to 250ms
+        // AX timeout) never holds up the rest of the window switcher.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(15)) {
+            if let snapshot = gathered.enableStreamingSnapshot() {
+                publishSnapshot(snapshot)
+            }
+        }
+    }
+
+    private func rebuildWindowRows(
+        applications: [(pid: pid_t, name: String, path: String)],
+        lists: [[WindowInfo]],
+        mode: WindowMode
+    ) {
+        listing.removeAll(keepingCapacity: true)
+        targets.removeAll(keepingCapacity: true)
+        for (application, windows) in zip(applications, lists) {
+            for window in windows {
+                let title = window.title.isEmpty ? "\(application.name) window" : window.title
+                switch mode {
+                case .close:
+                    guard let closeButton = window.closeButton else { continue }
+                    // Pressing the red button, exactly as a click would: the app
+                    // can still ask about unsaved changes.
+                    add(
+                        title,
+                        iconPath: application.path,
+                        alternates: [application.name],
+                        CommandTarget(subtitle: "\(application.name) — close window", actionTitle: "Close Window") {
+                            AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+                        }
+                    )
+                case .focus:
+                    let pid = application.pid
+                    let targetWindow = window.window
+                    add(
+                        title,
+                        iconPath: application.path,
+                        alternates: [application.name],
+                        CommandTarget(
+                            subtitle: "\(application.name) — switch to window",
+                            actionTitle: "Switch to Window",
+                            keepsOpen: false
+                        ) {
+                            if (Self.attribute(targetWindow, kAXMinimizedAttribute) as? Bool) == true {
+                                AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                            }
+                            AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+                            AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+                            NSRunningApplication(processIdentifier: pid)?.activate()
+                        }
+                    )
                 }
             }
         }
     }
 
-    /// Collects each app's windows from the threads that asked for them.
+    /// Collects each app's windows concurrently. If all apps answer within 15ms,
+    /// publishes once; otherwise streams responsive apps at 15ms and updates as
+    /// slower apps arrive.
     private final class WindowLists: @unchecked Sendable {
         private let lock = NSLock()
         private var stored: [[WindowInfo]]
+        private var remaining: Int
+        private var streaming = false
+        private var hasAnyWindows = false
 
         init(count: Int) {
             stored = Array(repeating: [], count: count)
+            remaining = count
         }
 
-        func set(_ windows: [WindowInfo], at index: Int) {
-            lock.lock()
-            stored[index] = windows
-            lock.unlock()
-        }
-
-        var lists: [[WindowInfo]] {
+        func record(_ windows: [WindowInfo], at index: Int) -> [[WindowInfo]]? {
             lock.lock()
             defer { lock.unlock() }
-            return stored
+            stored[index] = windows
+            if !windows.isEmpty { hasAnyWindows = true }
+            remaining -= 1
+            if remaining == 0 {
+                return stored
+            }
+            if streaming && !windows.isEmpty {
+                return stored
+            }
+            return nil
+        }
+
+        func enableStreamingSnapshot() -> [[WindowInfo]]? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard remaining > 0 else { return nil }
+            streaming = true
+            return hasAnyWindows ? stored : nil
         }
     }
 
@@ -559,16 +598,28 @@ final class CommandProvider {
         // An app that is hung gets this long, not the default six seconds.
         AXUIElementSetMessagingTimeout(element, 0.25)
         guard let windows = attribute(element, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
+        let keys: [CFString] = requireCloseButton
+            ? [kAXCloseButtonAttribute as CFString, kAXTitleAttribute as CFString]
+            : [kAXCloseButtonAttribute as CFString, kAXSubroleAttribute as CFString, kAXTitleAttribute as CFString]
+        let cfKeys = keys as CFArray
         return windows.compactMap { window in
-            let closeButton = self.element(window, kAXCloseButtonAttribute)
+            var valuesRef: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(
+                window, cfKeys, AXCopyMultipleAttributeOptions(rawValue: 0), &valuesRef
+            ) == .success, let values = valuesRef as? [AnyObject], values.count == keys.count else {
+                return nil
+            }
+            let closeButton: AXUIElement? = CFGetTypeID(values[0]) == AXUIElementGetTypeID()
+                ? unsafeDowncast(values[0], to: AXUIElement.self) : nil
             if requireCloseButton {
                 // No close button means it is not a closable window (a sheet, a palette).
                 guard closeButton != nil else { return nil }
             } else {
-                let subrole = attribute(window, kAXSubroleAttribute) as? String
+                let subrole: String? = CFGetTypeID(values[1]) == CFStringGetTypeID() ? (values[1] as? String) : nil
                 guard closeButton != nil || subrole == (kAXStandardWindowSubrole as String) else { return nil }
             }
-            let title = (attribute(window, kAXTitleAttribute) as? String) ?? ""
+            let titleObj = values[requireCloseButton ? 1 : 2]
+            let title = CFGetTypeID(titleObj) == CFStringGetTypeID() ? ((titleObj as? String) ?? "") : ""
             return WindowInfo(title: title, window: window, closeButton: closeButton)
         }
     }

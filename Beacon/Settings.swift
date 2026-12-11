@@ -246,6 +246,9 @@ enum KeyBindings {
 enum Recents {
     private static let key = "recentPaths"
     private static let limit = 8
+    /// Cached `AppItem` metadata per path so opening the launcher on an empty
+    /// query avoids repeated LaunchServices `isFilePackage` lookups.
+    private static var cachedItems: [String: (isDirectory: Bool, item: AppItem)] = [:]
 
     static func record(_ path: String) {
         var paths = UserDefaults.standard.stringArray(forKey: key) ?? []
@@ -256,35 +259,46 @@ enum Recents {
     }
 
     static func clear() {
+        cachedItems.removeAll()
         UserDefaults.standard.removeObject(forKey: key)
     }
 
     /// Entries that have since been deleted or moved are left out.
     static func items(apps: ContiguousArray<AppItem> = []) -> [AppItem] {
         (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap { path in
-            var isDirectory: ObjCBool = false
-            guard exists(path, isDirectory: &isDirectory) else { return nil }
+            var isDirectory = false
+            guard exists(path, isDirectory: &isDirectory) else {
+                cachedItems[path] = nil
+                return nil
+            }
             if let app = apps.first(where: { $0.bundlePath == path }) { return app }
+            if let cached = cachedItems[path], cached.isDirectory == isDirectory {
+                return cached.item
+            }
             let fileName = (path as NSString).lastPathComponent
+            let item: AppItem
             if fileName.lowercased().hasSuffix(".app") {
-                return AppItem(
+                item = AppItem(
                     name: (fileName as NSString).deletingPathExtension,
                     bundlePath: path,
                     lastModified: .distantPast,
                     kind: .app
                 )
+            } else {
+                var isFolder = isDirectory
+                if isFolder, !path.hasPrefix("/Volumes/"),
+                   FileBrowser.isPackageDirectory(name: fileName, path: path) {
+                    isFolder = false
+                }
+                item = AppItem(
+                    name: fileName,
+                    bundlePath: path,
+                    lastModified: .distantPast,
+                    kind: isFolder ? .folder : .file
+                )
             }
-            var isFolder = isDirectory.boolValue
-            if isFolder, !path.hasPrefix("/Volumes/"), fileName.contains("."),
-               NSWorkspace.shared.isFilePackage(atPath: path) {
-                isFolder = false
-            }
-            return AppItem(
-                name: fileName,
-                bundlePath: path,
-                lastModified: .distantPast,
-                kind: isFolder ? .folder : .file
-            )
+            cachedItems[path] = (isDirectory, item)
+            return item
         }
     }
 }
@@ -294,9 +308,12 @@ extension Recents {
     /// can hang for many seconds. For anything under /Volumes, the list of
     /// mounted volumes (which macOS already has in memory) is consulted
     /// instead, and the file itself is not touched.
-    fileprivate static func exists(_ path: String, isDirectory: inout ObjCBool) -> Bool {
+    fileprivate static func exists(_ path: String, isDirectory: inout Bool) -> Bool {
         guard path.hasPrefix("/Volumes/") else {
-            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            var info = Darwin.stat()
+            guard stat(path, &info) == 0 else { return false }
+            isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
+            return true
         }
         let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
         return mounted.contains { path == $0.path || path.hasPrefix($0.path + "/") }

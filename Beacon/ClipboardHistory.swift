@@ -126,6 +126,8 @@ final class ClipboardHistory {
 
     private(set) var entries: [Entry] = []
     private var timer: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isRunning = false
     private var lastChangeCount: Int
     private var tempPreviewURL: URL?
 
@@ -133,24 +135,70 @@ final class ClipboardHistory {
         lastChangeCount = NSPasteboard.general.changeCount
     }
 
-    /// Starts the 0.5s pasteboard polling timer.
+    /// Starts the coalesced pasteboard polling timer and sleep/wake observers.
     func start() {
-        guard timer == nil else { return }
+        guard !isRunning else { return }
+        isRunning = true
         lastChangeCount = NSPasteboard.general.changeCount
+        scheduleTimer()
+
+        let center = NSWorkspace.shared.notificationCenter
+        let pauseNames: [Notification.Name] = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ]
+        for name in pauseNames {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.invalidateTimer() }
+            })
+        }
+        let resumeNames: [Notification.Name] = [
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ]
+        for name in resumeNames {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    self.pollNow()
+                    self.scheduleTimer()
+                }
+            })
+        }
+        workspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollNow() }
+        })
+    }
+
+    /// Stops polling and removes any temporary Quick Look preview file.
+    func stop() {
+        isRunning = false
+        invalidateTimer()
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.forEach { center.removeObserver($0) }
+        workspaceObservers.removeAll()
+        cleanupPreviewFile()
+    }
+
+    private func scheduleTimer() {
+        guard timer == nil else { return }
         let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.pollNow()
             }
         }
+        timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
-    /// Stops polling and removes any temporary Quick Look preview file.
-    func stop() {
+    private func invalidateTimer() {
         timer?.invalidate()
         timer = nil
-        cleanupPreviewFile()
     }
 
     /// Checks `NSPasteboard.general.changeCount` immediately and captures any new entry.

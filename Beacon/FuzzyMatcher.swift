@@ -29,9 +29,29 @@ struct FuzzyMatcher {
     /// Lowercases and folds Latin diacritics so unaccented queries ("cafe")
     /// match accented names ("Café.pdf"), returning native contiguous UTF-8.
     static func normalize(_ string: String) -> String {
-        var result = string.utf8.allSatisfy({ $0 < 0x80 })
-            ? string.lowercased()
-            : string.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        var isASCII = true
+        var hasUppercase = false
+        for byte in string.utf8 {
+            if byte >= 0x80 {
+                isASCII = false
+                break
+            }
+            if byte >= 0x41 && byte <= 0x5A {
+                hasUppercase = true
+            }
+        }
+        if isASCII {
+            if !hasUppercase {
+                // Already lowercase ASCII: share the underlying String storage buffer.
+                var result = string
+                result.makeContiguousUTF8()
+                return result
+            }
+            var result = string.lowercased()
+            result.makeContiguousUTF8()
+            return result
+        }
+        var result = string.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
         result.makeContiguousUTF8()
         return result
     }
@@ -152,11 +172,14 @@ struct FuzzyMatcher {
         let lengthPenalty = min(n, 99)          // shorter names win within a tier
         var substringAt = -1
 
-        if m <= n {
-            let first = query[0]
-            var i = 0
-            while i <= n - m {
-                if name[i] == first, occurs(query, in: name, at: i) {
+        if m <= n, let base = name.baseAddress {
+            let first = Int32(query[0])
+            let lastStart = n - m
+            var searchFrom = 0
+            while searchFrom <= lastStart,
+                  let found = memchr(base + searchFrom, first, lastStart - searchFrom + 1) {
+                let i = base.distance(to: found.assumingMemoryBound(to: UInt8.self))
+                if m == 1 || occurs(query, in: name, at: i) {
                     if i == 0 {
                         return m == n ? 10_000 : 9_000 - min(n - m, 900)
                     }
@@ -165,7 +188,7 @@ struct FuzzyMatcher {
                     }
                     if substringAt < 0 { substringAt = i }
                 }
-                i += 1
+                searchFrom = i + 1
             }
         }
 
@@ -175,12 +198,15 @@ struct FuzzyMatcher {
         if minTier > 5_000 { return 0 }
 
         // Word-boundary match: every query character either starts a word or
-        // continues the word the previous character matched in.
-        wordStarts.removeAll(keepingCapacity: true)
-        for i in 0..<n where isWordStart(name, cased, i) { wordStarts.append(i) }
-        for firstWord in wordStarts.indices
-        where boundaryMatch(compact, 0, name, wordStarts, firstWord) {
-            return 5_000 - min(firstWord * 20, 400) - lengthPenalty
+        // continues the word the previous character matched in. Pre-filter with
+        // SIMD `memchr` so non-matching files skip `wordStarts` construction.
+        if compact.count <= n, let base = name.baseAddress, containsInOrder(compact, base: base, count: n) {
+            wordStarts.removeAll(keepingCapacity: true)
+            for i in 0..<n where isWordStart(name, cased, i) { wordStarts.append(i) }
+            for firstWord in wordStarts.indices
+            where boundaryMatch(compact, 0, name, wordStarts, firstWord) {
+                return 5_000 - min(firstWord * 20, 400) - lengthPenalty
+            }
         }
 
         if minTier > 3_000 { return 0 }
@@ -266,6 +292,17 @@ struct FuzzyMatcher {
         // A word may be skipped ("vc" -> Visual Studio Code), but only after the
         // match has started; the caller picks the starting word.
         return qi > 0 && boundaryMatch(query, qi, name, starts, word + 1)
+    }
+
+    @inline(__always)
+    private static func containsInOrder(_ bytes: [UInt8], base: UnsafePointer<UInt8>, count: Int) -> Bool {
+        var offset = 0
+        for byte in bytes {
+            guard offset < count,
+                  let found = memchr(base + offset, Int32(byte), count - offset) else { return false }
+            offset = base.distance(to: found.assumingMemoryBound(to: UInt8.self)) + 1
+        }
+        return true
     }
 
     @inline(__always)
