@@ -426,6 +426,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     /// One row per excluded folder; rebuilt whenever the list changes.
     private let excludedList = NSStackView()
     private var keyMonitor: Any?
+    /// Suppresses `tableViewSelectionDidChange` during programmatic reloads and selection syncs.
+    private var isUpdatingTables = false
 
     private static let accessibilityHelp =
         "Double-tap needs Accessibility access. Allow Beacon under System Settings > Privacy & Security > Accessibility; it switches on by itself a moment later."
@@ -485,15 +487,30 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             KeyBindings.grid(fontSize: 11, keyColor: colors.text, actionColor: colors.secondaryText)
         )
         fitWindowToPane()   // the shortcut list was just rebuilt
-        // Rows carry their colours, so rebuild them, then put the highlights
-        // back: the current section, and the theme that is in effect.
+        // Update live row colours in place (preserving active mouse tracking)
+        // and sync selection without re-entering `tableViewSelectionDidChange`.
         let section = max(sidebar.selectedRow, 0)
-        sidebar.reloadData()
-        themeList.reloadData()
-        sidebar.selectRowIndexes(IndexSet(integer: section), byExtendingSelection: false)
-        themeList.selectRowIndexes(
-            IndexSet(integer: Theme.allCases.firstIndex(of: theme) ?? 0), byExtendingSelection: false
-        )
+        let themeIndex = Theme.allCases.firstIndex(of: theme) ?? 0
+        isUpdatingTables = true
+        defer { isUpdatingTables = false }
+        for table in [sidebar, themeList] {
+            table.enumerateAvailableRowViews { rowView, _ in
+                if let themedRow = rowView as? ThemedRowView {
+                    themedRow.selectionColor = colors.selection
+                    themedRow.needsDisplay = true
+                }
+                if let cell = rowView.view(atColumn: 0) as? ThemedCellView {
+                    cell.textColor = colors.text
+                    cell.selectedTextColor = colors.selectionText
+                }
+            }
+        }
+        if sidebar.selectedRow != section {
+            sidebar.selectRowIndexes(IndexSet(integer: section), byExtendingSelection: false)
+        }
+        if themeList.selectedRow != themeIndex {
+            themeList.selectRowIndexes(IndexSet(integer: themeIndex), byExtendingSelection: false)
+        }
     }
 
     /// A one-line explanation shown under a control.
@@ -853,9 +870,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.contentView = content
         window.setContentSize(NSSize(width: 680, height: 560))
 
+        isUpdatingTables = true
         sidebar.reloadData()
         themeList.reloadData()
         sidebar.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        let savedThemeIndex = Theme.allCases.firstIndex(of: Preferences.theme) ?? 0
+        themeList.selectRowIndexes(IndexSet(integer: savedThemeIndex), byExtendingSelection: false)
+        isUpdatingTables = false
         showPane(.general)
     }
 
@@ -944,7 +965,9 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard let table = notification.object as? NSTableView, table.selectedRow >= 0 else { return }
+        guard !isUpdatingTables,
+              let table = notification.object as? NSTableView,
+              table.selectedRow >= 0 else { return }
         if table === sidebar {
             showPane(Pane.allCases[table.selectedRow])
         } else {

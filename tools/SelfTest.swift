@@ -684,6 +684,32 @@ enum SelfTest {
               "Return on a 'clip' row copies it back to the clipboard and hides Beacon")
         launcher.show()
 
+        // Settings theme switching (regression check for NSTableView reload recursion)
+        let savedTheme = Preferences.theme
+        defer {
+            Preferences.theme = savedTheme
+            launcher.applyTheme()
+        }
+        let settingsController = SettingsWindowController()
+        settingsController.onThemeChange = { launcher.applyTheme() }
+        settingsController.show(doubleTapActive: false, pane: "Appearance")
+        if let settingsWindow = NSApp.windows.first(where: { $0.title == "Beacon Settings" }),
+           let content = settingsWindow.contentView,
+           let themeTable = find(NSTableView.self, in: content, where: { $0.numberOfRows == Theme.allCases.count }),
+           let nordIndex = Theme.allCases.firstIndex(of: .nord) {
+            themeTable.selectRowIndexes(IndexSet(integer: nordIndex), byExtendingSelection: false)
+            check(Preferences.theme == .nord && themeTable.selectedRow == nordIndex,
+                  "selecting Nord in Settings applies and retains Nord without recursion")
+            let freshSettings = SettingsWindowController()
+            _ = freshSettings
+            check(Preferences.theme == .nord,
+                  "constructing SettingsWindowController preserves saved non-system theme")
+            settingsWindow.close()
+        } else {
+            check(false, "located Appearance theme table in Beacon Settings")
+        }
+        launcher.show()
+
         // --- dismissing
         type("abc")
         key(.escape)
