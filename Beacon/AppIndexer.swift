@@ -8,8 +8,9 @@ struct AppItem: Sendable, Equatable {
     /// `.command` rows act on something that is running (quit an app, close a
     /// window) instead of opening something on disk; `.calculation` is the
     /// answer to a sum typed into the search field; `.setting` opens a macOS
-    /// System Settings pane; `.web` opens a URL or web search in the browser.
-    enum Kind: Sendable { case app, folder, file, command, calculation, setting, web }
+    /// System Settings pane; `.web` opens a URL or web search in the browser;
+    /// `.ai` sends a question to the configured LLM in a floating chat window.
+    enum Kind: Sendable { case app, folder, file, command, calculation, setting, web, ai }
 
     let name: String
     let loweredName: String

@@ -710,6 +710,67 @@ enum SelfTest {
         }
         launcher.show()
 
+        // --- AI query, endpoint normalization, markdown & settings pane
+        let savedEndpoint = Preferences.llmEndpoint
+        let savedModel = Preferences.llmModel
+        LLMKeychain.useTestOverride = true
+        LLMKeychain.testOverrideKey = "test-secret"
+        defer {
+            Preferences.llmEndpoint = savedEndpoint
+            Preferences.llmModel = savedModel
+            LLMKeychain.testOverrideKey = nil
+            LLMKeychain.useTestOverride = false
+        }
+
+        check(AIQuery("airdrop") == nil, "'airdrop' is not treated as an 'ai' command")
+        check(AIQuery("ai")?.prompt == "", "bare 'ai' parses with an empty prompt")
+        check(AIQuery("ai check disk space")?.prompt == "check disk space", "'ai <prompt>' extracts the prompt")
+        check(
+            LLMClient.normalizeEndpoint("wallfacer.local:9931/v1/") == "http://wallfacer.local:9931",
+            "normalizeEndpoint adds http:// and strips trailing /v1/"
+        )
+        check(
+            LLMClient.normalizeEndpoint("http://wallfacer.local:9931/v1/chat/completions") == "http://wallfacer.local:9931",
+            "normalizeEndpoint strips /v1/chat/completions"
+        )
+        let resolvedClip = AIQuery("ai explain @clip")?.resolvedPrompt(clipboardText: "systemctl --failed") ?? ""
+        check(resolvedClip.contains("systemctl --failed") && !resolvedClip.contains("@clip"),
+              "@clip expands clipboard text into a fenced block: '\(resolvedClip)'")
+        check(
+            ChatSession.lastFencedCodeBlock(in: "```bash\ndf -h\n```\n\nHuman-readable sizes.") == "df -h",
+            "lastFencedCodeBlock extracts the command without fence markers"
+        )
+        let renderedMD = ChatMarkdown.render("Run `df -h`:\n```bash\ndf -h\n```", colors: Theme.nord.colors)
+        check(renderedMD.string.contains("df -h"), "ChatMarkdown renders inline and fenced code blocks")
+
+        Preferences.llmEndpoint = ""
+        Preferences.llmModel = ""
+        clear()
+        type("ai")
+        check(rows() == ["Configure Local LLM…"], "unconfigured 'ai' offers AI Settings setup: \(rows())")
+
+        Preferences.llmEndpoint = "wallfacer.local:9931"
+        clear()
+        type("ai how do I check disk space?")
+        check(rows().first == "Ask AI: \"how do I check disk space?\"",
+              "configured 'ai <question>' shows Ask AI row first: \(rows())")
+        check(subtitles().first?.contains("wallfacer.local:9931") == true,
+              "Ask AI subtitle shows normalized server host: \(subtitles())")
+        clear()
+
+        settingsController.show(doubleTapActive: false, pane: "AI")
+        if let settingsWindow = NSApp.windows.first(where: { $0.title == "Beacon Settings" }),
+           let content = settingsWindow.contentView {
+            let endpointField = find(NSTextField.self, in: content) {
+                $0.placeholderString == "http://wallfacer.local:9931" && !$0.isHiddenOrHasHiddenAncestor
+            }
+            check(endpointField != nil, "Settings --settings AI opens the AI pane with Server URL field visible")
+            settingsWindow.close()
+        } else {
+            check(false, "opened Beacon Settings on the AI pane")
+        }
+        launcher.show()
+
         // --- dismissing
         type("abc")
         key(.escape)

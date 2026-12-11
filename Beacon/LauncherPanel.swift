@@ -113,8 +113,12 @@ final class LauncherPanelController: NSObject {
     private let fileSearch = FileSearch()
     /// Set while the query is a command ("quit ...", "close ...").
     private var commandQuery: CommandQuery?
+    /// Set while the query is `ai` or `ai <prompt>`.
+    private var aiQuery: AIQuery?
     /// Set while the query is a direct URL or web search bang.
     private var webQuery: WebQuery?
+    /// Opens Beacon's Settings window, optionally on a named pane (e.g. `"AI"`).
+    var onOpenSettings: ((String?) -> Void)?
     /// The current query read as a location on disk; nil when the field is empty.
     private var browseQuery: BrowseQuery?
     private var results: [AppItem] = []
@@ -432,13 +436,16 @@ final class LauncherPanelController: NSObject {
         selectionMovedByUser = false
         commandQuery = CommandQuery(query)
         if commandQuery == nil { commands.invalidate() }
-        calculation = commandQuery == nil ? Calculator.evaluate(query) : nil
-        webQuery = (commandQuery == nil && calculation == nil) ? WebQuery(query) : nil
-        // A command or direct URL/bang is not a path, so none of the browsing keys apply to it.
-        browseQuery = (commandQuery == nil && webQuery == nil) ? BrowseQuery(query) : nil
-        showingRecents = browseQuery == nil && commandQuery == nil && webQuery == nil
+        aiQuery = commandQuery == nil ? AIQuery(query) : nil
+        calculation = (commandQuery == nil && aiQuery == nil) ? Calculator.evaluate(query) : nil
+        webQuery = (commandQuery == nil && aiQuery == nil && calculation == nil) ? WebQuery(query) : nil
+        // A command, AI prompt, or direct URL/bang is not a path, so none of the browsing keys apply to it.
+        browseQuery = (commandQuery == nil && aiQuery == nil && webQuery == nil) ? BrowseQuery(query) : nil
+        showingRecents = browseQuery == nil && commandQuery == nil && aiQuery == nil && webQuery == nil
         if let commandQuery {
             results = commands.results(for: commandQuery, limit: Layout.browseLimit)
+        } else if let aiQuery {
+            results = makeAIResults(for: aiQuery)
         } else if let webQuery {
             results = [AppItem(
                 name: webQuery.title,
@@ -481,12 +488,108 @@ final class LauncherPanelController: NSObject {
         resizeToFitResults()
     }
 
+    /// Builds the launcher rows for `ai` and `ai <prompt>`. `AppItem.bundlePath`
+    /// carries the row's subtitle and `tag` selects the action:
+    /// `0` = ask as typed, `1` = attach latest clipboard text, `2` = open AI Settings.
+    private func makeAIResults(for query: AIQuery) -> [AppItem] {
+        let normalized = LLMClient.normalizeEndpoint(Preferences.llmEndpoint)
+        guard !normalized.isEmpty else {
+            let title = query.prompt.isEmpty ? "Configure Local LLM…" : "Ask AI: \"\(query.prompt)\""
+            return [AppItem(
+                name: title,
+                bundlePath: "No server URL configured — Return opens Settings → AI",
+                lastModified: .distantPast,
+                kind: .ai,
+                tag: 2
+            )]
+        }
+
+        let host = LLMClient.hostSummary(for: normalized, model: Preferences.llmModel)
+        let recentClipEntry = clipboard.entries.first { entry in
+            switch entry.content {
+            case .text, .url: true
+            case .file: false
+            }
+        }
+
+        var items: [AppItem] = []
+        if query.prompt.isEmpty {
+            items.append(AppItem(
+                name: "Open Ask AI",
+                bundlePath: "\(host) — Open floating chat window",
+                lastModified: .distantPast,
+                kind: .ai,
+                tag: 0
+            ))
+            if let clip = recentClipEntry {
+                items.append(AppItem(
+                    name: "Ask AI about Clipboard",
+                    bundlePath: "\(host) — \"\(clip.title)\"",
+                    lastModified: .distantPast,
+                    kind: .ai,
+                    tag: 1
+                ))
+            }
+        } else {
+            items.append(AppItem(
+                name: "Ask AI: \"\(query.prompt)\"",
+                bundlePath: "\(host) — Open floating answer",
+                lastModified: .distantPast,
+                kind: .ai,
+                tag: 0
+            ))
+            if let clip = recentClipEntry,
+               query.prompt.range(of: "@clip", options: .caseInsensitive) == nil {
+                items.append(AppItem(
+                    name: "Ask AI with Clipboard: \"\(query.prompt)\"",
+                    bundlePath: "Attaches \"\(clip.title)\" · \(host)",
+                    lastModified: .distantPast,
+                    kind: .ai,
+                    tag: 1
+                ))
+            }
+        }
+        return items
+    }
+
+    private static func aiRowIcon(colors: ThemeColors) -> NSImage {
+        let size = NSSize(width: Layout.iconSize, height: Layout.iconSize)
+        return NSImage(size: size, flipped: false) { rect in
+            let box = rect.insetBy(dx: 2, dy: 2)
+            let fill = colors.background != nil
+                ? colors.folder.withAlphaComponent(0.20)
+                : NSColor.controlAccentColor.withAlphaComponent(0.16)
+            fill.setFill()
+            NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).fill()
+
+            let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+            if let base = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Ask AI")?
+                .withSymbolConfiguration(config) {
+                let tint = colors.background != nil ? colors.folder : NSColor.controlAccentColor
+                let symbol = (base.copy() as? NSImage) ?? base
+                symbol.lockFocus()
+                tint.set()
+                NSRect(origin: .zero, size: symbol.size).fill(using: .sourceAtop)
+                symbol.unlockFocus()
+                let origin = NSPoint(
+                    x: rect.midX - symbol.size.width * 0.5,
+                    y: rect.midY - symbol.size.height * 0.5
+                )
+                symbol.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
+            }
+            return true
+        }
+    }
+
     /// Updates the leading search-bar symbol and tint to reflect the active mode.
     private func updateSearchIcon() {
         let symbol: String
         let tint: NSColor
         if commandQuery != nil {
             symbol = "terminal"
+            tint = colors.secondaryText
+        } else if aiQuery != nil {
+            symbol = "sparkles"
             tint = colors.secondaryText
         } else if calculation != nil {
             symbol = "equal.circle"
@@ -667,6 +770,18 @@ final class LauncherPanelController: NSObject {
             if let targetURL = URL(string: item.bundlePath) {
                 NSWorkspace.shared.open(targetURL)
             }
+        case .ai:
+            let activeAI = aiQuery
+            let tag = item.tag
+            let clipText = (tag == 1 || activeAI?.prompt.range(of: "@clip", options: .caseInsensitive) != nil)
+                ? clipboard.latestText : nil
+            hide()
+            if tag == 2 {
+                onOpenSettings?("AI")
+            } else if let activeAI {
+                let prompt = activeAI.resolvedPrompt(clipboardText: clipText, attachClipboard: tag == 1)
+                ChatWindow.start(prompt: prompt)
+            }
         case .folder:
             enterOrComplete(row: row)
         case .app:
@@ -714,7 +829,7 @@ final class LauncherPanelController: NSObject {
         guard results.indices.contains(row) else { return nil }
         switch results[row].kind {
         case .app, .file, .folder: return results[row]
-        case .command, .calculation, .setting, .web: return nil
+        case .command, .calculation, .setting, .web, .ai: return nil
         }
     }
 
@@ -827,6 +942,7 @@ final class LauncherPanelController: NSObject {
         case .calculation: "Copy Result"
         case .setting: "Open Settings"
         case .web: "Open in Browser"
+        case .ai: item.tag == 2 ? "Configure AI…" : "Ask AI"
         case .folder: "Enter Folder"
         case .app, .file: "Open"
         }
@@ -913,7 +1029,7 @@ final class LauncherPanelController: NSObject {
             return URL(fileURLWithPath: item.bundlePath)
         case .command:
             return commands.target(for: item)?.previewURL?()
-        case .calculation, .setting, .web:
+        case .calculation, .setting, .web, .ai:
             return nil
         }
     }
@@ -1056,6 +1172,9 @@ final class LauncherPanelController: NSObject {
                 hints = ["↩ Open Settings", "⎋ Cancel"]
             case .web:
                 hints = ["↩ Open in Browser", "⎋ Cancel"]
+            case .ai:
+                let action = results[tableView.selectedRow].tag == 2 ? "↩ Open AI Settings" : "↩ Ask AI"
+                hints = [action, "@clip attaches clipboard", "⎋ Cancel"]
             case .command:
                 let target = commands.target(for: results[tableView.selectedRow])
                 if target?.previewURL != nil {
@@ -1214,7 +1333,7 @@ final class LauncherPanelController: NSObject {
         switch item.kind {
         case .setting: SystemPanes.iconPath
         case .web: WebQuery.defaultBrowserPath
-        case .app, .file, .folder, .command, .calculation: item.bundlePath
+        case .app, .file, .folder, .command, .calculation, .ai: item.bundlePath
         }
     }
 
@@ -1501,6 +1620,8 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
             subtitle = "System Settings"
         case .web:
             subtitle = webQuery?.subtitle ?? "Open URL in default browser"
+        case .ai:
+            subtitle = item.bundlePath
         case .app:
             subtitle = (item.bundlePath as NSString).abbreviatingWithTildeInPath
         case .file, .folder:
@@ -1524,7 +1645,7 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
             nameColor = colors.color(for: detail.category)
         }
         let query = highlightQuery
-        let skipHighlight = query.isEmpty || item.kind == .calculation || item.kind == .web
+        let skipHighlight = query.isEmpty || item.kind == .calculation || item.kind == .web || item.kind == .ai
         cell.configure(
             title: title,
             // Worked out here, for the handful of rows on screen, so that
@@ -1535,12 +1656,16 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
         )
         // A stand-in of the right general kind until the real icon is read,
         // so rows never show an empty square.
-        let path = iconPath(for: item)
-        if let icon = icons.cachedIcon(forPath: path) {
-            cell.iconView.image = icon
+        if item.kind == .ai {
+            cell.iconView.image = Self.aiRowIcon(colors: colors)
         } else {
-            cell.iconView.image = icons.placeholder(for: item.kind)
-            icons.load(path: path)
+            let path = iconPath(for: item)
+            if let icon = icons.cachedIcon(forPath: path) {
+                cell.iconView.image = icon
+            } else {
+                cell.iconView.image = icons.placeholder(for: item.kind)
+                icons.load(path: path)
+            }
         }
         return cell
     }
@@ -1774,7 +1899,7 @@ private final class IconLoader {
         switch kind {
         case .folder: Self.folderIcon
         case .file: Self.fileIcon
-        case .app, .command, .calculation, .setting, .web: Self.appIcon
+        case .app, .command, .calculation, .setting, .web, .ai: Self.appIcon
         }
     }
 

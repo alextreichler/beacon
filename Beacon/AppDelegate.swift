@@ -31,6 +31,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installStatusItem()
 
         indexer.onChange = { [weak self] in self?.launcher.indexDidChange() }
+        launcher.onOpenSettings = { [weak self] pane in
+            guard let self else { return }
+            self.settings.show(doubleTapActive: self.doubleTapActive, pane: pane)
+        }
+        ChatWindow.onOpenAISettings = { [weak self] in
+            guard let self else { return }
+            self.settings.show(doubleTapActive: self.doubleTapActive, pane: "AI")
+        }
         indexer.start()
         clipboard.start()
         launcher.prewarm()
@@ -67,6 +75,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showLauncher() {
         launcher.show()
+    }
+
+    @objc private func showAskAI() {
+        if LLMClient.normalizeEndpoint(Preferences.llmEndpoint).isEmpty {
+            settings.show(doubleTapActive: doubleTapActive, pane: "AI")
+        } else {
+            ChatWindow.start()
+        }
     }
 
     @objc private func showSettings() {
@@ -135,7 +151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateShowItemTitle()
             return true
         }
-        settings.onThemeChange = { [weak self] in self?.launcher.applyTheme() }
+        settings.onThemeChange = { [weak self] in
+            self?.launcher.applyTheme()
+            ChatWindow.applyThemeToAll()
+        }
         settings.onHintsChange = { [weak self] in self?.launcher.hintsPreferenceChanged() }
         settings.onExcludedChange = { [weak self] in self?.launcher.excludedFoldersChanged() }
         settings.onDoubleTapChange = { [weak self] choice in
@@ -163,6 +182,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(show)
         showItem = show
         updateShowItemTitle()
+        let askAIItem = NSMenuItem(title: "Ask AI…", action: #selector(showAskAI), keyEquivalent: "")
+        askAIItem.target = self
+        menu.addItem(askAIItem)
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -188,8 +210,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
         editItem.submenu = edit
+
+        let windowMenu = NSMenu(title: "Window")
+        let floatItem = NSMenuItem(
+            title: "Float on Top",
+            action: #selector(ChatWindow.toggleFloatOnTop(_:)),
+            keyEquivalent: "t"
+        )
+        floatItem.keyEquivalentModifierMask = [.control, .command]
+        windowMenu.addItem(floatItem)
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let windowItem = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
+        windowItem.submenu = windowMenu
+
         let mainMenu = NSMenu()
         mainMenu.addItem(editItem)
+        mainMenu.addItem(windowItem)
         NSApp.mainMenu = mainMenu
     }
 }

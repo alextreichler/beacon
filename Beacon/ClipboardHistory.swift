@@ -256,6 +256,23 @@ final class ClipboardHistory {
         cleanupPreviewFile()
     }
 
+    /// Latest non-confidential text or URL string on the clipboard, polling once
+    /// first so something copied right before opening Beacon is already available.
+    var latestText: String? {
+        pollNow()
+        for entry in entries {
+            switch entry.content {
+            case .text(let text):
+                return text
+            case .url(let url):
+                return url.absoluteString
+            case .file:
+                continue
+            }
+        }
+        return nil
+    }
+
     private func record(_ content: Entry.Content, sourceApp: String?, notify: Bool = true) {
         entries.removeAll { $0.content == content }
         entries.insert(Entry(id: UUID(), content: content, capturedAt: Date(), sourceApp: sourceApp), at: 0)

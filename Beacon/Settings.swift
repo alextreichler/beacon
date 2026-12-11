@@ -185,6 +185,30 @@ enum Preferences {
         get { defaults.string(forKey: "launcherScreen").flatMap(LauncherScreen.init(rawValue:)) ?? .mouse }
         set { defaults.set(newValue.rawValue, forKey: "launcherScreen") }
     }
+
+    /// Base URL of the OpenAI-compatible LLM server (e.g. `http://wallfacer.local:9931`).
+    static var llmEndpoint: String {
+        get { defaults.string(forKey: "llmEndpoint") ?? "" }
+        set { defaults.set(newValue, forKey: "llmEndpoint") }
+    }
+
+    /// Optional model identifier. When empty, `"model"` is omitted so single-model
+    /// servers like `llama-server` answer with whichever GGUF is currently loaded.
+    static var llmModel: String {
+        get { defaults.string(forKey: "llmModel") ?? "" }
+        set { defaults.set(newValue, forKey: "llmModel") }
+    }
+
+    /// System instructions prepended to every new Ask AI conversation.
+    static var llmSystemPrompt: String {
+        get {
+            guard defaults.object(forKey: "llmSystemPrompt") != nil else {
+                return LLMConfiguration.defaultSystemPrompt
+            }
+            return defaults.string(forKey: "llmSystemPrompt") ?? ""
+        }
+        set { defaults.set(newValue, forKey: "llmSystemPrompt") }
+    }
 }
 
 /// The launcher's keys, for the reference list in Settings and the hover
@@ -216,6 +240,7 @@ enum KeyBindings {
         ("emptytrash  trash  dark", "Empty or browse Trash, switch dark mode"),
         ("caffeinate  screensaver", "Keep Mac awake, start screen saver"),
         ("uuid  ip", "Generate UUIDv4, copy local IP address"),
+        ("ai …", "Ask your local or OpenAI-compatible LLM (@clip adds clipboard)"),
         ("g …  ddg …  gh …", "Web search (or type https://… / localhost:…)"),
         ("1920*1080  72f to c", "Sums, sizes & unit conversions; ↩ copies"),
     ]
@@ -390,13 +415,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     var onExcludedChange: (() -> Void)?
 
     private enum Pane: Int, CaseIterable {
-        case general, shortcuts, files, appearance
+        case general, shortcuts, files, ai, appearance
 
         var title: String {
             switch self {
             case .general: "General"
             case .shortcuts: "Shortcuts"
             case .files: "Files"
+            case .ai: "AI"
             case .appearance: "Appearance"
             }
         }
@@ -406,6 +432,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             case .general: "gearshape"
             case .shortcuts: "keyboard"
             case .files: "folder"
+            case .ai: "sparkles"
             case .appearance: "paintpalette"
             }
         }
@@ -442,6 +469,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let bindingsBox = NSStackView()
     /// One row per excluded folder; rebuilt whenever the list changes.
     private let excludedList = NSStackView()
+    private let llmEndpointField = NSTextField()
+    private let llmApiKeyField = NSSecureTextField()
+    private let clearApiKeyButton = NSButton(title: "Clear", target: nil, action: nil)
+    private let llmModelCombo = NSComboBox()
+    private let testLLMButton = NSButton(title: "Test Connection", target: nil, action: nil)
+    private let llmStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private var llmStatusIsError = false
+    private let llmSystemPromptField = NSTextField()
+    private let resetPromptButton = NSButton(title: "Reset Default", target: nil, action: nil)
     private var keyMonitor: Any?
     /// Suppresses `tableViewSelectionDidChange` during programmatic reloads and selection syncs.
     private var isUpdatingTables = false
@@ -464,11 +500,19 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         hintsCheckbox.state = Preferences.showHints ? .on : .off
         screenPopup.selectItem(at: LauncherScreen.allCases.firstIndex(of: Preferences.launcherScreen) ?? 0)
         setStatus(generalStatus, "")
+        llmEndpointField.stringValue = Preferences.llmEndpoint
+        llmApiKeyField.stringValue = ""
+        refreshApiKeyControls()
+        llmModelCombo.stringValue = Preferences.llmModel
+        llmSystemPromptField.stringValue = Preferences.llmSystemPrompt
+        llmStatusIsError = false
+        setStatus(llmStatusLabel, "")
         rebuildTerminalMenu()
         rebuildExcludedList()
         applyTheme()
         if let wanted = Pane.allCases.first(where: { $0.title.lowercased() == pane?.lowercased() }) {
             sidebar.selectRowIndexes(IndexSet(integer: wanted.rawValue), byExtendingSelection: false)
+            showPane(wanted)
         }
 
         // An agent app is never frontmost on its own; without activating, the
@@ -492,6 +536,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         textLabels.forEach { $0.textColor = colors.text }
         shortcutStatus.textColor = colors.secondaryText
         generalStatus.textColor = colors.secondaryText
+        llmStatusLabel.textColor = llmStatusIsError ? .systemRed : colors.secondaryText
         noteLabels.forEach { $0.textColor = colors.secondaryText }
         for checkbox in [loginCheckbox, hintsCheckbox] {
             checkbox.attributedTitle = NSAttributedString(
@@ -598,6 +643,57 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     @objc private func hintsChanged() {
         Preferences.showHints = hintsCheckbox.state == .on
         onHintsChange?()
+    }
+
+    // MARK: AI / Local LLM
+
+    private func refreshApiKeyControls() {
+        let hasStored = LLMKeychain.hasKey()
+        llmApiKeyField.placeholderString = hasStored
+            ? "Stored in Keychain — type to replace"
+            : "Optional (Bearer token)"
+        clearApiKeyButton.isHidden = !hasStored && llmApiKeyField.stringValue.isEmpty
+    }
+
+    @objc private func clearApiKeyPressed() {
+        llmApiKeyField.stringValue = ""
+        _ = LLMKeychain.setKey("")
+        refreshApiKeyControls()
+        llmStatusIsError = false
+        setStatus(llmStatusLabel, "Removed API key from Keychain.")
+    }
+
+    @objc private func resetSystemPromptPressed() {
+        Preferences.llmSystemPrompt = LLMConfiguration.defaultSystemPrompt
+        llmSystemPromptField.stringValue = Preferences.llmSystemPrompt
+    }
+
+    @objc private func testLLMConnectionPressed() {
+        Preferences.llmEndpoint = llmEndpointField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        Preferences.llmModel = llmModelCombo.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        testLLMButton.isEnabled = false
+        llmStatusIsError = false
+        llmStatusLabel.textColor = colors.secondaryText
+        setStatus(llmStatusLabel, "Connecting…")
+
+        LLMClient.testConnection(endpoint: Preferences.llmEndpoint, apiKey: LLMKeychain.apiKey()) { [weak self] result in
+            guard let self else { return }
+            self.testLLMButton.isEnabled = true
+            switch result {
+            case .success(let report):
+                self.llmModelCombo.removeAllItems()
+                if !report.models.isEmpty {
+                    self.llmModelCombo.addItems(withObjectValues: report.models)
+                }
+                self.llmStatusIsError = false
+                self.llmStatusLabel.textColor = self.colors.secondaryText
+                self.setStatus(self.llmStatusLabel, "✓ " + report.summary)
+            case .failure(let error):
+                self.llmStatusIsError = true
+                self.llmStatusLabel.textColor = .systemRed
+                self.setStatus(self.llmStatusLabel, error.localizedDescription)
+            }
+        }
     }
 
     private func label(_ text: String) -> NSTextField {
@@ -811,10 +907,49 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         loginCheckbox.action = #selector(loginChanged)
         hintsCheckbox.target = self
         hintsCheckbox.action = #selector(hintsChanged)
-        for label in [shortcutStatus, generalStatus] {
+        for label in [shortcutStatus, generalStatus, llmStatusLabel] {
             label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-            label.widthAnchor.constraint(equalToConstant: 280).isActive = true
+            label.widthAnchor.constraint(equalToConstant: 330).isActive = true
         }
+
+        // AI controls
+        llmEndpointField.placeholderString = "http://wallfacer.local:9931"
+        llmEndpointField.lineBreakMode = .byTruncatingTail
+        llmEndpointField.usesSingleLineMode = true
+        llmEndpointField.delegate = self
+        llmEndpointField.widthAnchor.constraint(equalToConstant: 310).isActive = true
+
+        llmApiKeyField.usesSingleLineMode = true
+        llmApiKeyField.delegate = self
+        llmApiKeyField.widthAnchor.constraint(equalToConstant: 245).isActive = true
+        clearApiKeyButton.bezelStyle = .rounded
+        clearApiKeyButton.controlSize = .small
+        clearApiKeyButton.target = self
+        clearApiKeyButton.action = #selector(clearApiKeyPressed)
+        let apiKeyRow = NSStackView(views: [llmApiKeyField, clearApiKeyButton])
+        apiKeyRow.spacing = 8
+
+        llmModelCombo.placeholderString = "Optional (uses server default)"
+        llmModelCombo.completes = true
+        llmModelCombo.delegate = self
+        llmModelCombo.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        testLLMButton.bezelStyle = .rounded
+        testLLMButton.target = self
+        testLLMButton.action = #selector(testLLMConnectionPressed)
+        let modelRow = NSStackView(views: [llmModelCombo, testLLMButton])
+        modelRow.spacing = 8
+
+        llmSystemPromptField.placeholderString = LLMConfiguration.defaultSystemPrompt
+        llmSystemPromptField.usesSingleLineMode = false
+        llmSystemPromptField.cell?.wraps = true
+        llmSystemPromptField.cell?.isScrollable = false
+        llmSystemPromptField.delegate = self
+        llmSystemPromptField.widthAnchor.constraint(equalToConstant: 310).isActive = true
+        llmSystemPromptField.heightAnchor.constraint(equalToConstant: 58).isActive = true
+        resetPromptButton.bezelStyle = .rounded
+        resetPromptButton.controlSize = .small
+        resetPromptButton.target = self
+        resetPromptButton.action = #selector(resetSystemPromptPressed)
 
         configure(themeList, rowHeight: 34)
         themeList.style = .plain   // the row view draws its own rounded highlight
@@ -856,6 +991,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 [NSGridCell.emptyContentView, addExcludedButton],
                 [NSGridCell.emptyContentView, note("File search covers your home folder. Folders listed here, and everything inside them, are left out. Hidden files, ~/Library and build folders such as node_modules are always left out.")],
                 [NSGridCell.emptyContentView, note("The first time Beacon reads Desktop, Documents or Downloads, macOS asks whether to allow it. Exclude a folder to avoid being asked for it.")],
+            ])),
+            pane("AI", grid([
+                [label("Server URL:"), llmEndpointField],
+                [NSGridCell.emptyContentView, note("Base URL of your llama.cpp, Ollama, LM Studio, or OpenAI-compatible server (for example http://wallfacer.local:9931).")],
+                [label("API key:"), apiKeyRow],
+                [NSGridCell.emptyContentView, note("Optional. Kept in the macOS Keychain and sent as Authorization: Bearer.")],
+                [label("Model:"), modelRow],
+                [NSGridCell.emptyContentView, note("Leave blank for single-model servers like llama-server. Test Connection checks /v1/models and lists available IDs.")],
+                [NSGridCell.emptyContentView, llmStatusLabel],
+                [label("System prompt:"), llmSystemPromptField],
+                [NSGridCell.emptyContentView, resetPromptButton],
+                [NSGridCell.emptyContentView, note("Type \"ai <question>\" in Beacon to open a floating answer window. Include @clip to attach your latest clipboard text.")],
             ])),
             pane("Appearance", themeScroll),
         ]
@@ -933,6 +1080,30 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = false
         return scroll
+    }
+}
+
+extension SettingsWindowController: NSTextFieldDelegate, NSComboBoxDelegate {
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField else { return }
+        if field === llmEndpointField {
+            Preferences.llmEndpoint = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if field === llmApiKeyField {
+            let ok = LLMKeychain.setKey(field.stringValue)
+            field.textColor = ok ? .labelColor : .systemRed
+            refreshApiKeyControls()
+        } else if field === llmModelCombo {
+            Preferences.llmModel = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if field === llmSystemPromptField {
+            Preferences.llmSystemPrompt = field.stringValue
+        }
+    }
+
+    func comboBoxSelectionDidChange(_ notification: Notification) {
+        let idx = llmModelCombo.indexOfSelectedItem
+        if idx >= 0, let chosen = llmModelCombo.itemObjectValue(at: idx) as? String {
+            Preferences.llmModel = chosen.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
     }
 }
 
