@@ -227,6 +227,7 @@ enum KeyBindings {
         ("⌘⌫", "Move to the Trash (while browsing a folder)"),
         ("⌘1 – ⌘8", "Open that row"),
         ("⌘T", "Open in your terminal"),
+        ("⌘I", "Ask AI about selected file, folder, or clip"),
         ("⌘O", "Actions and Open With"),
         ("⌃W  ⌃U  ⌃K", "Delete word / to start / to end"),
         ("⌃A", "Select all"),

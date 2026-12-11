@@ -624,6 +624,15 @@ private final class ChatComposerView: NSTextView {
 
 private final class ChatContentView: NSView {
     var onLayout: (() -> Void)?
+    var onDropFileURL: ((URL) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -633,6 +642,23 @@ private final class ChatContentView: NSView {
     override func layout() {
         super.layout()
         onLayout?()
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL]
+        return (urls?.isEmpty == false) ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], let first = urls.first else { return false }
+        onDropFileURL?(first)
+        return true
     }
 }
 
@@ -652,6 +678,7 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
     private static let rowSpacing: CGFloat = 6
     private static let sendButtonSize: CGFloat = 24
     private static let statusHeight: CGFloat = 16
+    private static let attachmentBarHeight: CGFloat = 24
     private static let composerInset = NSEdgeInsets(top: 7, left: 9, bottom: 7, right: 9)
     private static let cascadeStep: CGFloat = 26
     private static let cascadeCount: CGFloat = 6
@@ -671,6 +698,10 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
     private let composerBox = NSView()
     private let composerScrollView = NSScrollView()
     private let composer = ChatComposerView()
+    private let attachmentBar = NSView()
+    private let attachmentIcon = NSImageView()
+    private let attachmentLabel = NSTextField(labelWithString: "")
+    private let attachmentClearButton = NSButton()
     private let statusLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
     private let sendButton = NSButton()
@@ -681,15 +712,21 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
     private let settingsButton = NSButton()
 
     private weak var activeAnswerView: ChatMessageView?
+    private(set) var pendingAttachment: AIFileAttachment?
+    private var lastSubmittedAttachment: AIFileAttachment?
     private var stickToBottom = true
     private var isStreaming = false
     private var statusResetWorkItem: DispatchWorkItem?
 
-    /// Opens a new floating chat window and immediately sends `prompt` if non-empty.
+    /// Opens a new floating chat window with an optional pre-loaded file/folder
+    /// attachment and immediately sends `prompt` if non-empty.
     @discardableResult
-    static func start(prompt: String = "") -> ChatWindow {
+    static func start(prompt: String = "", attachment: AIFileAttachment? = nil) -> ChatWindow {
         let window = ChatWindow()
         openWindows.append(window)
+        if let attachment {
+            window.attach(attachment)
+        }
         window.presentOnChosenScreen()
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -722,6 +759,7 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
 
         configureTranscript()
         configureComposer()
+        configureAttachmentBar()
         configureStatus()
         configureTitlebarAccessories()
         configureChrome()
@@ -752,6 +790,11 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
         composer.placeholderColor = colors.secondaryText
         composerBox.layer?.backgroundColor = ChatMarkdown.codeBackgroundColor(for: colors).cgColor
         composerBox.layer?.borderColor = colors.separator.cgColor
+        attachmentBar.layer?.backgroundColor = ChatMarkdown.codeBackgroundColor(for: colors).cgColor
+        attachmentBar.layer?.borderColor = colors.separator.cgColor
+        attachmentIcon.contentTintColor = colors.folder
+        attachmentLabel.textColor = colors.text
+        attachmentClearButton.contentTintColor = colors.secondaryText
 
         if statusLabel.textColor != .systemRed {
             statusLabel.textColor = colors.secondaryText
@@ -828,16 +871,71 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
 
     // MARK: Actions & Streaming Lifecycle
 
+    func attach(_ attachment: AIFileAttachment) {
+        pendingAttachment = attachment
+        let symbol = attachment.isDirectory ? "folder.fill" : "doc.text.fill"
+        attachmentIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        attachmentLabel.stringValue = attachment.badge
+        attachmentBar.isHidden = false
+        composer.placeholder = "Ask about \(attachment.displayName)… (or press ↩ to summarize)"
+        composer.needsDisplay = true
+        if session.messages.isEmpty {
+            title = "Ask AI — \(attachment.displayName)"
+        }
+        refreshSendButtonEnabled()
+        content.needsLayout = true
+    }
+
+    @objc private func clearAttachmentPressed() {
+        pendingAttachment = nil
+        attachmentBar.isHidden = true
+        composer.placeholder = "Ask a follow-up…"
+        composer.needsDisplay = true
+        if session.messages.isEmpty {
+            title = "Ask AI — \(session.hostLabel)"
+        }
+        refreshSendButtonEnabled()
+        content.needsLayout = true
+    }
+
     func submit(_ rawPrompt: String) {
         let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !session.isStreaming else { return }
+        guard !session.isStreaming else { return }
+        let attachment = pendingAttachment
+        guard !trimmed.isEmpty || attachment != nil else { return }
+
+        let question: String
+        if !trimmed.isEmpty {
+            question = trimmed
+        } else if let attachment {
+            question = attachment.isDirectory
+                ? "Summarize what is inside this folder."
+                : "Summarize and explain this file."
+        } else {
+            return
+        }
+
+        let displayPrompt: String
+        let wirePrompt: String?
+        if let attachment {
+            displayPrompt = "📎 \(attachment.badge)\n\(question)"
+            wirePrompt = "\(attachment.wireContext)\n\nQuestion: \(question)"
+            lastSubmittedAttachment = attachment
+            pendingAttachment = nil
+            attachmentBar.isHidden = true
+            composer.placeholder = "Ask a follow-up…"
+        } else {
+            displayPrompt = question
+            wirePrompt = nil
+            lastSubmittedAttachment = nil
+        }
 
         let firstTurn = session.messages.isEmpty
         composer.string = ""
         content.needsLayout = true
 
         let userView = appendMessageView(role: .user)
-        userView.setText(trimmed)
+        userView.setText(displayPrompt)
 
         let assistantView = appendMessageView(role: .assistant)
         activeAnswerView = assistantView
@@ -846,7 +944,7 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
         setStatus("Thinking…", isError: false)
         let deltaSink = assistantView.makeDeltaSink()
 
-        session.send(trimmed) { [weak self, weak assistantView] event in
+        session.send(displayPrompt, wirePrompt: wirePrompt) { [weak self, weak assistantView] event in
             switch event {
             case .text(let delta):
                 deltaSink(delta)
@@ -856,13 +954,18 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
                 }
             case .finished(let fullAnswer):
                 MainActor.assumeIsolated {
+                    self?.lastSubmittedAttachment = nil
                     if firstTurn {
-                        self?.updateWindowTitle(forFirstPrompt: trimmed)
+                        self?.updateWindowTitle(forFirstPrompt: attachment?.displayName ?? question)
                     }
                     self?.finishTurn(answer: fullAnswer, error: nil, view: assistantView)
                 }
             case .failed(let errorMessage):
                 MainActor.assumeIsolated {
+                    if let saved = self?.lastSubmittedAttachment, self?.pendingAttachment == nil {
+                        self?.attach(saved)
+                    }
+                    self?.lastSubmittedAttachment = nil
                     self?.finishTurn(answer: nil, error: errorMessage, view: assistantView)
                 }
             }
@@ -935,7 +1038,9 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
     }
 
     private func refreshSendButtonEnabled() {
-        sendButton.isEnabled = isStreaming || composer.string.contains(where: { !$0.isWhitespace })
+        sendButton.isEnabled = isStreaming
+            || pendingAttachment != nil
+            || composer.string.contains(where: { !$0.isWhitespace })
     }
 
     private func refreshCopyButtons() {
@@ -978,6 +1083,8 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
     private func handleComposerEscape() {
         if session.isStreaming {
             session.cancel()
+        } else if pendingAttachment != nil, composer.string.isEmpty {
+            clearAttachmentPressed()
         } else if composer.string.isEmpty {
             performClose(nil)
         }
@@ -1045,11 +1152,15 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
         effectView.autoresizingMask = [.width, .height]
         content.autoresizingMask = [.width, .height]
         content.onLayout = { [weak self] in self?.layoutContents() }
+        content.onDropFileURL = { [weak self] url in
+            guard let attachment = AIFileAttachment.fromPath(url.path) else { return }
+            self?.attach(attachment)
+        }
 
         let root = NSView(frame: NSRect(origin: .zero, size: Self.defaultSize))
         effectView.frame = root.bounds
         content.frame = root.bounds
-        content.subviews = [scrollView, spinner, statusLabel, composerBox, sendButton]
+        content.subviews = [scrollView, spinner, statusLabel, attachmentBar, composerBox, sendButton]
         root.subviews = [effectView, content]
         contentView = root
     }
@@ -1105,6 +1216,27 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
         sendButton.isBordered = false
         sendButton.imagePosition = .imageOnly
         setStreamingState(false)
+    }
+
+    private func configureAttachmentBar() {
+        attachmentBar.wantsLayer = true
+        attachmentBar.layer?.cornerRadius = 7
+        attachmentBar.layer?.cornerCurve = .continuous
+        attachmentBar.layer?.borderWidth = 1
+        attachmentBar.isHidden = true
+
+        attachmentIcon.imageScaling = .scaleProportionallyDown
+        attachmentLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        attachmentLabel.lineBreakMode = .byTruncatingMiddle
+
+        attachmentClearButton.target = self
+        attachmentClearButton.action = #selector(clearAttachmentPressed)
+        attachmentClearButton.isBordered = false
+        attachmentClearButton.imagePosition = .imageOnly
+        attachmentClearButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Remove attachment")
+        attachmentClearButton.toolTip = "Detach file (⎋)"
+
+        attachmentBar.subviews = [attachmentIcon, attachmentLabel, attachmentClearButton]
     }
 
     private func configureStatus() {
@@ -1186,6 +1318,23 @@ final class ChatWindow: NSWindow, NSWindowDelegate {
         )
 
         var nextBottom = Self.padding + rowHeight + Self.rowSpacing
+        if !attachmentBar.isHidden {
+            attachmentBar.frame = NSRect(
+                x: Self.padding,
+                y: nextBottom,
+                width: composerWidth,
+                height: Self.attachmentBarHeight
+            )
+            attachmentIcon.frame = NSRect(x: 8, y: 4, width: 15, height: 16)
+            attachmentClearButton.frame = NSRect(x: composerWidth - 22, y: 4, width: 16, height: 16)
+            attachmentLabel.frame = NSRect(
+                x: 27,
+                y: 4,
+                width: max(0, composerWidth - 53),
+                height: 16
+            )
+            nextBottom += Self.attachmentBarHeight + Self.rowSpacing
+        }
         if !statusLabel.isHidden {
             if !spinner.isHidden {
                 spinner.frame = NSRect(x: Self.padding, y: nextBottom, width: Self.statusHeight, height: Self.statusHeight)

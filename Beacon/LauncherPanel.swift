@@ -910,6 +910,33 @@ final class LauncherPanelController: NSObject {
         )
     }
 
+    /// Returns an `AIFileAttachment` when `row` is a file, folder, app bundle,
+    /// or clipboard history entry that can be handed to Ask AI.
+    private func aiAttachment(for row: Int) -> AIFileAttachment? {
+        guard results.indices.contains(row) else { return nil }
+        if let item = diskItem(row) {
+            return AIFileAttachment.fromPath(item.bundlePath)
+        }
+        if results[row].kind == .command {
+            return commands.target(for: results[row])?.aiAttachment?()
+        }
+        return nil
+    }
+
+    /// Command-I: open a floating Ask AI window with the selected file, folder,
+    /// or clipboard item attached (or open Settings → AI if not configured yet).
+    @discardableResult
+    private func askAIAbout(row: Int) -> Bool {
+        guard let attachment = aiAttachment(for: row) else { return false }
+        hide()
+        if LLMClient.normalizeEndpoint(Preferences.llmEndpoint).isEmpty {
+            onOpenSettings?("AI")
+        } else {
+            ChatWindow.start(attachment: attachment)
+        }
+        return true
+    }
+
     private func open(row: Int, withApplicationAt application: URL) {
         guard results.indices.contains(row) else { return }
         let item = results[row]
@@ -951,8 +978,17 @@ final class LauncherPanelController: NSObject {
             if previewTargetURL(for: row) != nil {
                 add("Quick Look", #selector(menuQuickLook), key: "y", modifiers: .command)
             }
+            if commands.target(for: item)?.aiAttachment != nil {
+                add("Ask AI about Clip…", #selector(menuAskAI), key: "i", modifiers: .command)
+            }
             return
         }
+        let askTitle = switch item.kind {
+        case .folder: "Ask AI about Folder…"
+        case .app: "Ask AI about App…"
+        default: "Ask AI about File…"
+        }
+        add(askTitle, #selector(menuAskAI), key: "i", modifiers: .command)
         add("Reveal in Finder", #selector(menuReveal), key: "\r", modifiers: .command)
         add("Quick Look", #selector(menuQuickLook), key: "y", modifiers: .command)
         add("Copy Path", #selector(menuCopyPath), key: "c", modifiers: [.command, .shift])
@@ -999,6 +1035,7 @@ final class LauncherPanelController: NSObject {
     @objc private func menuCopyFile() { copyFile(row: menuRow) }
     @objc private func menuTrash() { moveToTrash(row: menuRow) }
     @objc private func menuOpenInTerminal() { openInTerminal(row: menuRow) }
+    @objc private func menuAskAI() { askAIAbout(row: menuRow) }
 
     @objc private func menuQuickLook() {
         tableView.selectRowIndexes(IndexSet(integer: menuRow), byExtendingSelection: false)
@@ -1163,9 +1200,9 @@ final class LauncherPanelController: NSObject {
             case .app:
                 hints = ["↩ Open", "⌘↩ Reveal in Finder", "⇧⌘C Copy Path", "⌘O Actions"]
             case .folder:
-                hints = ["↩ or ⇥ Enter", "← Up", "Space Preview", "⌘T \(Preferences.terminalName)", "⌘⌫ Trash", "⌘O Actions"]
+                hints = ["↩ or ⇥ Enter", "← Up", "Space Preview", "⌘I Ask AI", "⌘T \(Preferences.terminalName)", "⌘⌫ Trash", "⌘O Actions"]
             case .file:
-                hints = ["↩ Open", "Space Preview", "⌘↩ Reveal", "⇧⌘C Copy Path", "⌥⌘C Copy File", "⌘O Actions"]
+                hints = ["↩ Open", "Space Preview", "⌘I Ask AI", "⌘↩ Reveal", "⇧⌘C Copy Path", "⌘O Actions"]
             case .calculation:
                 hints = ["↩ Copy Result", "+ - * / % ^ ( )", "0x… and 0b… numbers", "units: 72f to c, 4gb"]
             case .setting:
@@ -1177,7 +1214,9 @@ final class LauncherPanelController: NSObject {
                 hints = [action, "@clip attaches clipboard", "⎋ Cancel"]
             case .command:
                 let target = commands.target(for: results[tableView.selectedRow])
-                if target?.previewURL != nil {
+                if target?.previewURL != nil, target?.aiAttachment != nil {
+                    hints = ["↩ \(target?.actionTitle ?? "Run")", "⌘Y Preview", "⌘I Ask AI", "⎋ Cancel"]
+                } else if target?.previewURL != nil {
                     hints = ["↩ \(target?.actionTitle ?? "Run")", "⌘Y Preview", "⎋ Cancel"]
                 } else {
                     hints = target?.keepsOpen == false
@@ -1269,6 +1308,7 @@ final class LauncherPanelController: NSObject {
             switch character {
             case "y": togglePreview()
             case "t": openInTerminal(row: row)
+            case "i": return askAIAbout(row: row)
             case "o": showActionsMenu()
             default: return false
             }

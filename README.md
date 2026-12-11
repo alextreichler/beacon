@@ -67,6 +67,7 @@ Point **Settings → AI** at any local (`llama-server`, Ollama, LM Studio, vLLM)
 - **API Key** *(optional)* — Stored in the macOS Keychain and sent as `Authorization: Bearer`.
 - **Model** *(optional)* — Leave blank for single-model servers like `llama-server`, or click **Test Connection** to fetch available model IDs from `/v1/models`.
 - **Clipboard Context** — Include `@clip` in `ai explain @clip`, or choose the second **Ask AI with Clipboard** (`⌘2`) row when text is on your clipboard.
+- **File & Folder Context (`⌘I`)** — Press `⌘I` (or `⌘O` → **Ask AI about File/Folder…**) on any file, folder, or `clip` row—or drag a file onto an open chat window—to attach smart excerpts (head + tail for large logs, directory listings for folders, metadata for binaries).
 
 | Chat Window Key | Action |
 | --- | --- |
@@ -88,6 +89,7 @@ Point **Settings → AI** at any local (`llama-server`, Ollama, LM Studio, vLLM)
 | `Space` / `⌘Y` | Quick Look preview |
 | `⇧⌘C` / `⌥⌘C` | Copy path / copy file |
 | `⌘T` | Open folder in Terminal |
+| `⌘I` | Ask AI about selected file, folder, or clipboard entry |
 | `⌘⌫` | Move file to Trash (while browsing a path) |
 | `⌘O` | Open actions menu (**Open With**, etc.) |
 | `⌥↑` `⌥↓` | Cycle query history |

@@ -138,6 +138,228 @@ enum LLMKeychain {
     }
 }
 
+// MARK: - File & Folder Context Loader
+
+/// A file, folder, or clipboard snippet attached to a chat message.
+/// Sized conservatively (~8 KB max) so 4,096-token local `llama-server` slots
+/// still have plenty of room for system instructions, the question, and the reply.
+struct AIFileAttachment: Equatable, Sendable {
+    /// Short badge label shown in the attachment pill and user message bubble
+    /// (e.g. `"Makefile · 1.6 KB"` or `"app.log · last 6.8 KB of 140 KB"`).
+    let badge: String
+    /// Short name for composer placeholder (e.g. `"Makefile"`).
+    let displayName: String
+    /// Whether this attachment represents a directory listing.
+    let isDirectory: Bool
+    /// Full Markdown context block sent to the LLM on the wire.
+    let wireContext: String
+
+    private static let maxChars = 8_000
+    private static let logHeadChars = 1_200
+    private static let logTailChars = 6_600
+    private static let codeHeadChars = 6_200
+    private static let codeTailChars = 1_600
+    private static let maxReadBytes = 256 * 1024
+    private static let maxFolderEntries = 60
+
+    private static let logExtensions: Set<String> = ["log", "out", "err"]
+
+    /// Builds an attachment from a path on disk (file, folder, or bundle).
+    static func fromPath(_ rawPath: String) -> AIFileAttachment? {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let abbrev = (expanded as NSString).abbreviatingWithTildeInPath
+        let name = (expanded as NSString).lastPathComponent
+        var info = Darwin.stat()
+        guard stat(expanded, &info) == 0 else { return nil }
+
+        let isDir = (info.st_mode & S_IFMT) == S_IFDIR
+        let ext = (name as NSString).pathExtension.lowercased()
+        // Treat `.app` bundles as metadata/bundle entries rather than dumping Contents/.
+        if isDir, ext != "app" {
+            return makeDirectoryAttachment(path: expanded, abbrev: abbrev, name: name)
+        }
+        if isDir, ext == "app" {
+            let wire = """
+            Attached macOS application bundle: `\(abbrev)` (`\(expanded)`)
+            """
+            return AIFileAttachment(badge: "\(name) · App", displayName: name, isDirectory: false, wireContext: wire)
+        }
+        return makeFileAttachment(path: expanded, abbrev: abbrev, name: name, ext: ext, size: Int64(info.st_size), mode: info.st_mode)
+    }
+
+    /// Builds an attachment from an in-memory clipboard snippet.
+    static func fromClipboardText(_ rawText: String) -> AIFileAttachment? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lineCount = trimmed.reduce(1) { $1 == "\n" ? $0 + 1 : $0 }
+        let clipped = trimmed.count > maxChars
+            ? String(trimmed.prefix(codeHeadChars)) + "\n… [truncated clipboard snippet] …\n" + String(trimmed.suffix(codeTailChars))
+            : trimmed
+        let badge = lineCount > 1 ? "Clipboard · \(lineCount) lines" : "Clipboard · \(trimmed.count) chars"
+        let wire = "Attached clipboard text:\n```\n\(clipped)\n```"
+        return AIFileAttachment(badge: badge, displayName: "clipboard text", isDirectory: false, wireContext: wire)
+    }
+
+    private static func makeDirectoryAttachment(path: String, abbrev: String, name: String) -> AIFileAttachment {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(atPath: path))?.sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        } ?? []
+        let visible = entries.filter { !$0.hasPrefix(".") }
+        let chosen = (visible.isEmpty ? entries : visible).prefix(maxFolderEntries)
+
+        var lines: [String] = []
+        for item in chosen {
+            let full = (path as NSString).appendingPathComponent(item)
+            var st = Darwin.stat()
+            if lstat(full, &st) == 0 {
+                switch st.st_mode & S_IFMT {
+                case S_IFDIR:
+                    lines.append("\(item)/")
+                case S_IFLNK:
+                    let dest = (try? fm.destinationOfSymbolicLink(atPath: full)) ?? "?"
+                    lines.append("\(item) -> \(dest)")
+                default:
+                    lines.append("\(item)  (\(humanBytes(Int64(st.st_size))))")
+                }
+            } else {
+                lines.append(item)
+            }
+        }
+        if entries.count > chosen.count {
+            lines.append("… and \(entries.count - chosen.count) more entries")
+        }
+        let listing = lines.isEmpty ? "(empty directory)" : lines.joined(separator: "\n")
+        let wire = """
+        Attached folder: `\(abbrev)/` (full path: `\(path)`)
+        Entries (\(entries.count) total):
+        ```text
+        \(listing)
+        ```
+        """
+        return AIFileAttachment(
+            badge: "\(name)/ · \(entries.count) items",
+            displayName: "\(name)/",
+            isDirectory: true,
+            wireContext: wire
+        )
+    }
+
+    private static func makeFileAttachment(
+        path: String, abbrev: String, name: String, ext: String, size: Int64, mode: mode_t
+    ) -> AIFileAttachment {
+        let sizeText = humanBytes(size)
+        guard size > 0 else {
+            let wire = "Attached file: `\(abbrev)` (full path: `\(path)`, 0 bytes — empty file)."
+            return AIFileAttachment(badge: "\(name) · empty", displayName: name, isDirectory: false, wireContext: wire)
+        }
+
+        // Read head (and tail when large) without pulling multi-hundred-MB files into memory.
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            let wire = "Attached file: `\(abbrev)` (full path: `\(path)`, \(sizeText) — could not read contents)."
+            return AIFileAttachment(badge: "\(name) · \(sizeText)", displayName: name, isDirectory: false, wireContext: wire)
+        }
+        defer { try? handle.close() }
+
+        let headData = (try? handle.read(upToCount: min(Int(size), maxReadBytes))) ?? Data()
+        if isLikelyBinary(headData) {
+            let execNote = (mode & 0o111 != 0) ? ", executable" : ""
+            let kindNote = ext.isEmpty ? "binary file" : ".\(ext) binary file"
+            let wire = """
+            Attached file metadata (binary contents not embedded):
+            - Path: `\(abbrev)` (`\(path)`)
+            - Kind: \(kindNote)\(execNote)
+            - Size: \(sizeText) (\(size) bytes)
+            """
+            return AIFileAttachment(
+                badge: "\(name) · \(sizeText) (metadata)",
+                displayName: name,
+                isDirectory: false,
+                wireContext: wire
+            )
+        }
+
+        let isLog = logExtensions.contains(ext) || name.lowercased().contains(".log")
+        var tailData = Data()
+        if size > Int64(headData.count) {
+            let tailBytes = 32 * 1024
+            let offset = UInt64(max(0, size - Int64(tailBytes)))
+            try? handle.seek(toOffset: offset)
+            tailData = (try? handle.readToEnd()) ?? Data()
+        }
+
+        let headText = decodeText(headData)
+        let lang = ext.isEmpty ? "text" : ext
+
+        if tailData.isEmpty, headText.count <= maxChars {
+            let wire = """
+            Attached file: `\(abbrev)` (`\(sizeText)`)
+            ```\(lang)
+            \(headText)
+            ```
+            """
+            return AIFileAttachment(
+                badge: "\(name) · \(sizeText)",
+                displayName: name,
+                isDirectory: false,
+                wireContext: wire
+            )
+        }
+
+        let fullTailSource = tailData.isEmpty ? headText : decodeText(tailData)
+        let keepHead = isLog ? logHeadChars : codeHeadChars
+        let keepTail = isLog ? logTailChars : codeTailChars
+        let headSlice = String(headText.prefix(keepHead))
+        let tailSlice = String(fullTailSource.suffix(keepTail))
+        let excerptLabel = isLog ? "head + last \(humanBytes(Int64(tailSlice.utf8.count))) of \(sizeText)" : "excerpt of \(sizeText)"
+        let wire = """
+        Attached file: `\(abbrev)` (total size: \(sizeText); showing head + tail excerpt)
+        ```\(lang)
+        \(headSlice)
+        … [truncated middle of \(name) (\(sizeText))] …
+        \(tailSlice)
+        ```
+        """
+        return AIFileAttachment(
+            badge: "\(name) · \(excerptLabel)",
+            displayName: name,
+            isDirectory: false,
+            wireContext: wire
+        )
+    }
+
+    private static func isLikelyBinary(_ sample: Data) -> Bool {
+        let checkCount = min(sample.count, 4096)
+        guard checkCount > 0 else { return false }
+        var suspicious = 0
+        for byte in sample.prefix(checkCount) {
+            if byte == 0 { return true }
+            if byte < 0x09 || (byte > 0x0D && byte < 0x20) {
+                suspicious += 1
+            }
+        }
+        return suspicious * 10 > checkCount
+    }
+
+    private static func decodeText(_ data: Data) -> String {
+        String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
+    }
+
+    private static func humanBytes(_ bytes: Int64) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        let kb = Double(bytes) / 1024
+        if kb < 1024 {
+            return kb < 10 ? String(format: "%.1f KB", kb) : String(format: "%.0f KB", kb)
+        }
+        let mb = kb / 1024
+        if mb < 1024 {
+            return String(format: "%.1f MB", mb)
+        }
+        return String(format: "%.1f GB", mb / 1024)
+    }
+}
+
 // MARK: - Conversation Model
 
 struct ChatMessage: Sendable, Equatable {
@@ -147,7 +369,16 @@ struct ChatMessage: Sendable, Equatable {
     }
 
     let role: Role
+    /// Compact text shown in the UI transcript and copied with Copy Transcript.
     var text: String
+    /// Full payload sent to the LLM API (includes attached file contents when present).
+    var wireText: String
+
+    init(role: Role, text: String, wireText: String? = nil) {
+        self.role = role
+        self.text = text
+        self.wireText = wireText ?? text
+    }
 }
 
 struct LLMConfiguration: Sendable {
@@ -205,9 +436,9 @@ final class ChatSession {
         }
     }
 
-    /// Sends `prompt` and delivers `.text` on the background SSE queue and all
-    /// other events on `@MainActor`.
-    func send(_ prompt: String, onEvent: @escaping @Sendable (LLMEvent) -> Void) {
+    /// Sends `prompt` (with optional `wirePrompt` carrying attached file contents)
+    /// and delivers `.text` on the background SSE queue and all other events on `@MainActor`.
+    func send(_ prompt: String, wirePrompt: String? = nil, onEvent: @escaping @Sendable (LLMEvent) -> Void) {
         refreshConfigIfEmpty()
         let normalized = LLMClient.normalizeEndpoint(endpoint)
         guard !normalized.isEmpty else {
@@ -220,7 +451,7 @@ final class ChatSession {
             systemPrompt: systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
             apiKey: LLMKeychain.apiKey()
         )
-        messages.append(ChatMessage(role: .user, text: prompt))
+        messages.append(ChatMessage(role: .user, text: prompt, wireText: wirePrompt))
         let snapshot = messages
         let activeClient = LLMClient()
         self.client = activeClient
@@ -391,7 +622,7 @@ final class LLMClient: NSObject, @unchecked Sendable {
             wireMessages.append(["role": "system", "content": configuration.systemPrompt])
         }
         for message in messages {
-            wireMessages.append(["role": message.role.rawValue, "content": message.text])
+            wireMessages.append(["role": message.role.rawValue, "content": message.wireText])
         }
 
         var body: [String: Any] = [

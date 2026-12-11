@@ -69,6 +69,8 @@ struct CommandTarget {
     var keepsOpen = true
     /// Optional Quick Look preview URL (e.g. clipboard history files/text).
     var previewURL: (() -> URL?)? = nil
+    /// Optional Ask AI attachment builder (e.g. clipboard history entry).
+    var aiAttachment: (() -> AIFileAttachment?)? = nil
     let perform: () -> Void
 }
 
@@ -346,6 +348,16 @@ final class CommandProvider {
             let previewURL: () -> URL? = { [weak clipboard] in
                 clipboard?.previewURL(for: entry)
             }
+            let aiAttachment: () -> AIFileAttachment? = {
+                switch entry.content {
+                case .file(let url):
+                    AIFileAttachment.fromPath(url.path)
+                case .url(let url):
+                    AIFileAttachment.fromClipboardText(url.absoluteString)
+                case .text(let text):
+                    AIFileAttachment.fromClipboardText(text)
+                }
+            }
             add(
                 entry.title,
                 iconPath: entry.iconPath,
@@ -354,7 +366,8 @@ final class CommandProvider {
                     subtitle: entry.subtitle(relativeTo: now),
                     actionTitle: "Copy",
                     keepsOpen: false,
-                    previewURL: previewURL
+                    previewURL: previewURL,
+                    aiAttachment: aiAttachment
                 ) { [weak clipboard] in
                     clipboard?.copy(entry)
                 }

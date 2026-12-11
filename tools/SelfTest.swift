@@ -758,6 +758,49 @@ enum SelfTest {
               "Ask AI subtitle shows normalized server host: \(subtitles())")
         clear()
 
+        // File, log, binary, and folder attachments + Command-I shortcut
+        let aiDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("beacon-ai-attach-\(getpid())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: aiDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: aiDir) }
+
+        let scriptFile = aiDir.appendingPathComponent("deploy.sh")
+        try? "#!/bin/sh\necho hello\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+        let scriptAttach = AIFileAttachment.fromPath(scriptFile.path)
+        check(scriptAttach?.displayName == "deploy.sh" && scriptAttach?.wireContext.contains("echo hello") == true,
+              "AIFileAttachment embeds small script contents in a fenced block")
+
+        let bigLogFile = aiDir.appendingPathComponent("crash.log")
+        let logBody = "BOOT_START\n" + String(repeating: "info: normal tick\n", count: 900) + "FATAL_TAIL_MARKER\n"
+        try? logBody.write(to: bigLogFile, atomically: true, encoding: .utf8)
+        let logAttach = AIFileAttachment.fromPath(bigLogFile.path)
+        check(
+            logAttach?.wireContext.contains("BOOT_START") == true
+                && logAttach?.wireContext.contains("FATAL_TAIL_MARKER") == true
+                && (logAttach?.wireContext.count ?? 99_999) < 9_500,
+            "AIFileAttachment keeps head + tail of large .log files within 4K-context budget"
+        )
+
+        let binFile = aiDir.appendingPathComponent("blob.bin")
+        try? Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02]).write(to: binFile)
+        let binAttach = AIFileAttachment.fromPath(binFile.path)
+        check(binAttach?.badge.contains("(metadata)") == true && binAttach?.wireContext.contains("binary contents not embedded") == true,
+              "AIFileAttachment detects binary files and sends metadata only")
+
+        let dirAttach = AIFileAttachment.fromPath(aiDir.path)
+        check(dirAttach?.isDirectory == true && dirAttach?.wireContext.contains("deploy.sh") == true,
+              "AIFileAttachment summarizes directory entries")
+
+        type(aiDir.path + "/deploy.sh")
+        check(rows().first == "deploy.sh", "browsing to deploy.sh selects it: \(rows())")
+        command("i")
+        let openedChat = ChatWindow.openWindows.last
+        check(!launcher.isVisible && openedChat?.pendingAttachment?.displayName == "deploy.sh",
+              "Command-I on a file hides Beacon and opens ChatWindow with that file attached")
+        openedChat?.close()
+        launcher.show()
+        clear()
+
         settingsController.show(doubleTapActive: false, pane: "AI")
         if let settingsWindow = NSApp.windows.first(where: { $0.title == "Beacon Settings" }),
            let content = settingsWindow.contentView {
