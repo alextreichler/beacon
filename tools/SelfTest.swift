@@ -542,6 +542,148 @@ enum SelfTest {
                   "launcher opens cleanly under '\(mode.title)' placement")
         }
 
+        // --- Phase 4: calculator upgrades, URLs/bangs, system panes, new commands & clipboard history
+        let phase4Sums: [(String, String?)] = [
+            ("1_000_000", "1000000"), ("0xFF_00", "65280"), ("1_000_000 + 250_000", "1250000"),
+            ("1__000", nil), ("100_", nil),
+            ("50%", "0.5"), ("200 * 15%", "30"), ("15% of 200", "30"),
+            ("100 + 20%", "120"), ("100 - 20%", "80"), ("50% + 25%", "0.75"), ("10%3", "1"),
+            ("212f to c", "100 °C"), ("0c to f", "32 °F"), ("-40 f to c", "-40 °C"),
+            ("10km to mi", "6.21 mi"), ("10 mi in km", "16.09 km"),
+            ("100lb to kg", "45.36 kg"), ("70 kg -> lb", "154.32 lb"),
+        ]
+        for (expr, expected) in phase4Sums {
+            let answer = Calculator.evaluate(expr)?.text
+            check(answer == expected, "calculator '\(expr)' gives \(expected ?? "nil") (\(answer ?? "nil"))")
+        }
+        let byteCalc = Calculator.evaluate("512mb - 128mb")
+        check(byteCalc?.text == "402653184" && byteCalc?.detail.contains("384 MiB") == true,
+              "size-unit expression includes human MiB formatting: '\(byteCalc?.detail ?? "nil")'")
+        let ratioCalc = Calculator.evaluate("1.5gb / 4kb")
+        check(ratioCalc?.text == "393216" && ratioCalc?.detail.contains("KiB") != true,
+              "dimensionless size ratio omits byte unit suffix: '\(ratioCalc?.detail ?? "nil")'")
+
+        // System Settings deep links
+        for (query, expectedPane) in [
+            ("wifi", "Wi-Fi"), ("bluetooth", "Bluetooth"), ("login items", "Login Items"), ("privacy", "Privacy & Security"),
+        ] {
+            type(query)
+            let names = rows()
+            let subs = subtitles()
+            let idx = names.firstIndex(of: expectedPane)
+            check(idx != nil && idx.map({ subs[$0] == "System Settings" }) == true,
+                  "System Settings pane '\(expectedPane)' matches '\(query)': \(names)")
+            clear()
+        }
+
+        // URLs and web search bangs
+        check(WebQuery("g") == nil && WebQuery("g ") == nil, "bare 'g' is not treated as a web bang")
+        check(WebQuery("https://example.com")?.url.absoluteString == "https://example.com",
+              "WebQuery parses https URL")
+        check(WebQuery("localhost:3000/api")?.url.absoluteString == "http://localhost:3000/api",
+              "WebQuery parses localhost:<port> shorthand")
+        check(WebQuery("g swift concurrency")?.url.absoluteString == "https://www.google.com/search?q=swift%20concurrency",
+              "WebQuery builds Google bang URL")
+        check(WebQuery("ddg macos")?.url.absoluteString == "https://duckduckgo.com/?q=macos",
+              "WebQuery builds DuckDuckGo bang URL")
+        check(WebQuery("gh beacon")?.url.absoluteString == "https://github.com/search?q=beacon",
+              "WebQuery builds GitHub bang URL")
+
+        type("https://example.com")
+        check(rows() == ["https://example.com"] && subtitles().first == "Open URL in default browser",
+              "typing an https URL shows a browser row instead of browsing folders: \(rows())")
+        clear()
+        type("localhost:3000")
+        check(rows() == ["localhost:3000"] && subtitles().first?.contains("http://localhost:3000") == true,
+              "typing localhost:3000 shows a browser row: \(rows())")
+        clear()
+        type("gh swift")
+        check(rows() == ["Search GitHub for \"swift\""] && subtitles().first?.hasPrefix("github.com") == true,
+              "typing 'gh swift' shows a GitHub search row: \(rows())")
+        clear()
+
+        // Extra commands: focus/win, screensaver, caffeinate, trash, uuid, ip
+        for verb in ["focus", "win"] {
+            type(verb)
+            wait(1.0)
+            if AXIsProcessTrusted() {
+                check(!rows().isEmpty && subtitles().allSatisfy { $0.hasSuffix("switch to window") },
+                      "'\(verb)' lists open windows to switch to (\(rows().count) found)")
+            } else {
+                check(rows() == ["Allow Accessibility access to list windows"],
+                      "without Accessibility access, '\(verb)' explains what is needed")
+            }
+            clear()
+        }
+
+        type("screensaver")
+        check(rows() == ["Start Screen Saver"], "'screensaver' offers Start Screen Saver row: \(rows())")
+        clear()
+
+        type("caffeinate")
+        check(rows() == ["Keep Mac Awake"], "'caffeinate' starts ready to enable: \(rows())")
+        key(.return)
+        launcher.show()
+        type("caffeinate")
+        check(rows() == ["Allow Mac to Sleep"], "after enabling, 'caffeinate' offers to disable: \(rows())")
+        key(.return)   // release assertion cleanly
+        launcher.show()
+
+        type("trash")
+        check(rows() == ["Trash"], "'trash' offers Trash row: \(rows())")
+        key(.return)
+        check(launcher.isVisible && text == "~/.Trash/", "'trash' switches the query to '~/.Trash/': '\(text)'")
+        clear()
+
+        type("uuid")
+        let generatedUUID = rows().first ?? ""
+        check(UUID(uuidString: generatedUUID) != nil, "'uuid' displays a valid UUIDv4: '\(generatedUUID)'")
+        key(.return)
+        check(NSPasteboard.general.string(forType: .string) == generatedUUID,
+              "'uuid' Return copies the generated UUID to the clipboard")
+        launcher.show()
+
+        type("ip")
+        check(!rows().isEmpty && subtitles().first?.contains("Return copies it") == true,
+              "'ip' lists local IP address(es): \(rows())")
+        clear()
+
+        // In-memory clipboard history (`clip` / `clip <filter>`, confidential ignore, Quick Look)
+        let clipboard = launcher.clipboardHistory
+        clipboard.clear()
+        let pb = NSPasteboard.general
+        func putText(_ value: String, extraType: NSPasteboard.PasteboardType? = nil) {
+            pb.clearContents()
+            pb.setString(value, forType: .string)
+            if let extraType { pb.setData(Data(), forType: extraType) }
+            clipboard.pollNow()
+        }
+        putText("beacon-clip-alpha")
+        putText("beacon-clip-secret", extraType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        putText("beacon-clip-transient", extraType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        putText("beacon-clip-beta")
+        pb.clearContents()
+        pb.writeObjects([URL(fileURLWithPath: root + "/doc.txt") as NSURL])
+        clipboard.pollNow()
+
+        type("clip")
+        let clipRows = rows()
+        check(clipRows.contains("doc.txt") && clipRows.contains("beacon-clip-beta") && clipRows.contains("beacon-clip-alpha"),
+              "'clip' lists recent file and text entries: \(clipRows)")
+        check(!clipRows.contains("beacon-clip-secret") && !clipRows.contains("beacon-clip-transient"),
+              "'clip' ignores concealed and transient pasteboard items")
+
+        type(" alpha")
+        check(rows() == ["beacon-clip-alpha"], "'clip alpha' filters clipboard history: \(rows())")
+        command("y")
+        check(previewVisible, "Command-Y opens Quick Look preview for text clipboard entries")
+        command("y")
+        check(!previewVisible, "Command-Y again closes the clipboard Quick Look preview")
+        key(.return)
+        check(!launcher.isVisible && pb.string(forType: .string) == "beacon-clip-alpha",
+              "Return on a 'clip' row copies it back to the clipboard and hides Beacon")
+        launcher.show()
+
         // --- dismissing
         type("abc")
         key(.escape)

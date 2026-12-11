@@ -109,9 +109,12 @@ final class LauncherPanelController: NSObject {
     private var matcher = FuzzyMatcher()
     private let browser = FileBrowser()
     private let commands = CommandProvider()
+    private let clipboard: ClipboardHistory
     private let fileSearch = FileSearch()
     /// Set while the query is a command ("quit ...", "close ...").
     private var commandQuery: CommandQuery?
+    /// Set while the query is a direct URL or web search bang.
+    private var webQuery: WebQuery?
     /// The current query read as a location on disk; nil when the field is empty.
     private var browseQuery: BrowseQuery?
     private var results: [AppItem] = []
@@ -155,8 +158,9 @@ final class LauncherPanelController: NSObject {
     private var historyDraft = ""
     private static let maxHistory = 20
 
-    init(indexer: AppIndexer) {
+    init(indexer: AppIndexer, clipboard: ClipboardHistory = ClipboardHistory()) {
         self.indexer = indexer
+        self.clipboard = clipboard
         super.init()
         buildViews()
         applyTheme()
@@ -174,8 +178,15 @@ final class LauncherPanelController: NSObject {
         fileSearch.start()
         icons.isWanted = { [weak self] path in self?.isNearVisible(path) ?? false }
         browser.onListingReady = { [weak self] in self?.listingArrived() }
+        commands.clipboard = clipboard
+        commands.onSetQuery = { [weak self] query in self?.setQuery(query) }
         commands.onUpdate = { [weak self] in
             guard let self, panel.isVisible, commandQuery != nil else { return }
+            updateResults()
+        }
+        clipboard.onChange = { [weak self] in
+            guard let self, panel.isVisible, commandQuery?.verb == .clip else { return }
+            commands.invalidate()
             updateResults()
         }
         // Follow apps as they launch and exit, both for the quit list and the running dot.
@@ -208,9 +219,12 @@ final class LauncherPanelController: NSObject {
     }
 
     var isVisible: Bool { panel.isVisible }
+    var clipboardHistory: ClipboardHistory { clipboard }
 
     /// Stops background work before the app exits.
     func shutdown() {
+        commands.shutdown()
+        clipboard.cleanupPreviewFile()
         fileSearch.stop()
     }
 
@@ -417,12 +431,21 @@ final class LauncherPanelController: NSObject {
         renderYear = FileDetail.currentYear()
         selectionMovedByUser = false
         commandQuery = CommandQuery(query)
+        if commandQuery == nil { commands.invalidate() }
         calculation = commandQuery == nil ? Calculator.evaluate(query) : nil
-        // A command is not a path, so none of the browsing keys apply to it.
-        browseQuery = commandQuery == nil ? BrowseQuery(query) : nil
-        showingRecents = browseQuery == nil && commandQuery == nil
+        webQuery = (commandQuery == nil && calculation == nil) ? WebQuery(query) : nil
+        // A command or direct URL/bang is not a path, so none of the browsing keys apply to it.
+        browseQuery = (commandQuery == nil && webQuery == nil) ? BrowseQuery(query) : nil
+        showingRecents = browseQuery == nil && commandQuery == nil && webQuery == nil
         if let commandQuery {
             results = commands.results(for: commandQuery, limit: Layout.browseLimit)
+        } else if let webQuery {
+            results = [AppItem(
+                name: webQuery.title,
+                bundlePath: webQuery.url.absoluteString,
+                lastModified: .distantPast,
+                kind: .web
+            )]
         } else if showingRecents {
             // Nothing typed: offer what was opened last.
             results = Recents.items(apps: indexer.apps)
@@ -467,6 +490,9 @@ final class LauncherPanelController: NSObject {
             tint = colors.secondaryText
         } else if calculation != nil {
             symbol = "equal.circle"
+            tint = colors.secondaryText
+        } else if webQuery != nil {
+            symbol = "globe"
             tint = colors.secondaryText
         } else if browseQuery?.namesFolder == true {
             symbol = "folder"
@@ -619,15 +645,27 @@ final class LauncherPanelController: NSObject {
             // point. Apps leaving the quit list is driven by macOS saying
             // they have exited (`applicationsChanged`); nothing announces a
             // window closing, so that list is rebuilt after a short pause.
+            let activeVerb = commandQuery?.verb
             recordHistory(searchField.stringValue)
             target.perform()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.panel.isVisible, let verb = self.commandQuery?.verb,
-                          !verb.listsApplications else { return }
+                          verb == activeVerb, !verb.listsApplications else { return }
                     self.commands.invalidate()
                     self.updateResults()
                 }
+            }
+        case .setting:
+            Frecency.record(item.bundlePath)
+            hide()
+            if let settingURL = URL(string: item.bundlePath) {
+                NSWorkspace.shared.open(settingURL)
+            }
+        case .web:
+            hide()
+            if let targetURL = URL(string: item.bundlePath) {
+                NSWorkspace.shared.open(targetURL)
             }
         case .folder:
             enterOrComplete(row: row)
@@ -676,7 +714,7 @@ final class LauncherPanelController: NSObject {
         guard results.indices.contains(row) else { return nil }
         switch results[row].kind {
         case .app, .file, .folder: return results[row]
-        case .command, .calculation: return nil
+        case .command, .calculation, .setting, .web: return nil
         }
     }
 
@@ -787,11 +825,18 @@ final class LauncherPanelController: NSObject {
         let openTitle = switch item.kind {
         case .command: commands.target(for: item)?.actionTitle ?? "Run"
         case .calculation: "Copy Result"
+        case .setting: "Open Settings"
+        case .web: "Open in Browser"
         case .folder: "Enter Folder"
         case .app, .file: "Open"
         }
         add(openTitle, #selector(menuOpen), key: "\r")
-        guard diskItem(row) != nil else { return }
+        guard diskItem(row) != nil else {
+            if previewTargetURL(for: row) != nil {
+                add("Quick Look", #selector(menuQuickLook), key: "y", modifiers: .command)
+            }
+            return
+        }
         add("Reveal in Finder", #selector(menuReveal), key: "\r", modifiers: .command)
         add("Quick Look", #selector(menuQuickLook), key: "y", modifiers: .command)
         add("Copy Path", #selector(menuCopyPath), key: "c", modifiers: [.command, .shift])
@@ -859,6 +904,20 @@ final class LauncherPanelController: NSObject {
         previewURL != nil && QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
     }
 
+    /// Returns the file URL Quick Look can preview for a row, or nil if not previewable.
+    private func previewTargetURL(for row: Int) -> URL? {
+        guard results.indices.contains(row) else { return nil }
+        let item = results[row]
+        switch item.kind {
+        case .app, .file, .folder:
+            return URL(fileURLWithPath: item.bundlePath)
+        case .command:
+            return commands.target(for: item)?.previewURL?()
+        case .calculation, .setting, .web:
+            return nil
+        }
+    }
+
     /// Space or Command-Y: preview the selected item, or close the preview.
     /// The preview is shown without giving it keyboard focus, so typing and
     /// the arrow keys keep driving the launcher and the preview follows the
@@ -868,8 +927,9 @@ final class LauncherPanelController: NSObject {
             closePreview()
             return
         }
-        guard results.indices.contains(tableView.selectedRow), let preview = QLPreviewPanel.shared() else { return }
-        previewURL = NSURL(fileURLWithPath: results[tableView.selectedRow].bundlePath)
+        guard let url = previewTargetURL(for: tableView.selectedRow),
+              let preview = QLPreviewPanel.shared() else { return }
+        previewURL = url as NSURL
         // Beacon is never the active app, and panels normally hide (or sit
         // behind other apps) in that state.
         preview.hidesOnDeactivate = false
@@ -886,6 +946,7 @@ final class LauncherPanelController: NSObject {
         }
         if isPreviewing { QLPreviewPanel.shared().orderOut(nil) }
         previewURL = nil
+        clipboard.cleanupPreviewFile()
         // Order matters: the panel asks for its item count while closing.
         if QLPreviewPanel.sharedPreviewPanelExists() { QLPreviewPanel.shared().reloadData() }
     }
@@ -913,11 +974,11 @@ final class LauncherPanelController: NSObject {
     /// The selection moved while the preview is up: show the new item.
     private func refreshPreview() {
         guard isPreviewing else { return }
-        guard results.indices.contains(tableView.selectedRow) else {
+        guard let url = previewTargetURL(for: tableView.selectedRow) else {
             closePreview()
             return
         }
-        previewURL = NSURL(fileURLWithPath: results[tableView.selectedRow].bundlePath)
+        previewURL = url as NSURL
         QLPreviewPanel.shared().reloadData()
     }
 
@@ -990,12 +1051,20 @@ final class LauncherPanelController: NSObject {
             case .file:
                 hints = ["↩ Open", "Space Preview", "⌘↩ Reveal", "⇧⌘C Copy Path", "⌥⌘C Copy File", "⌘O Actions"]
             case .calculation:
-                hints = ["↩ Copy Result", "+ - * / % ^ ( )", "0x… and 0b… numbers", "sizes such as 4gb"]
+                hints = ["↩ Copy Result", "+ - * / % ^ ( )", "0x… and 0b… numbers", "units: 72f to c, 4gb"]
+            case .setting:
+                hints = ["↩ Open Settings", "⎋ Cancel"]
+            case .web:
+                hints = ["↩ Open in Browser", "⎋ Cancel"]
             case .command:
                 let target = commands.target(for: results[tableView.selectedRow])
-                hints = target?.keepsOpen == false
-                    ? ["↩ \(target?.actionTitle ?? "Run")", "⎋ Cancel"]
-                    : ["↩ \(target?.actionTitle ?? "Run")", "the list stays open for the next one", "⎋ Done"]
+                if target?.previewURL != nil {
+                    hints = ["↩ \(target?.actionTitle ?? "Run")", "⌘Y Preview", "⎋ Cancel"]
+                } else {
+                    hints = target?.keepsOpen == false
+                        ? ["↩ \(target?.actionTitle ?? "Run")", "⎋ Cancel"]
+                        : ["↩ \(target?.actionTitle ?? "Run")", "the list stays open for the next one", "⎋ Done"]
+                }
             }
         } else {
             hints = ["Type to find apps and files", "/ or ~ to browse folders", "quit or close to list what is open"]
@@ -1105,9 +1174,14 @@ final class LauncherPanelController: NSObject {
             }
         }
         // Space previews, but only where it cannot be part of what is being
-        // typed: with an empty field, or right after a folder's slash.
-        if modifiers.isEmpty, character == " ", !results.isEmpty,
-           isPreviewing || searchField.stringValue.isEmpty || searchField.stringValue.hasSuffix("/") {
+        // typed: with an empty field, right after a folder's slash, or right
+        // after `clip ` when no filter has been typed yet.
+        let allowsSpacePreview = isPreviewing
+            || searchField.stringValue.isEmpty
+            || searchField.stringValue.hasSuffix("/")
+            || (commandQuery?.verb == .clip && searchField.stringValue.lowercased() == "clip ")
+        if modifiers.isEmpty, character == " ", !results.isEmpty, allowsSpacePreview,
+           isPreviewing || previewTargetURL(for: row) != nil {
             togglePreview()
             return true
         }
@@ -1136,10 +1210,18 @@ final class LauncherPanelController: NSObject {
         return true
     }
 
+    private func iconPath(for item: AppItem) -> String {
+        switch item.kind {
+        case .setting: SystemPanes.iconPath
+        case .web: WebQuery.defaultBrowserPath
+        case .app, .file, .folder, .command, .calculation: item.bundlePath
+        }
+    }
+
     private func showIcon(_ image: NSImage, forPath path: String) {
         // Rows may have been reused for other results since the load started, so
         // look the path up again instead of holding on to a cell.
-        for (row, item) in results.enumerated() where item.bundlePath == path {
+        for (row, item) in results.enumerated() where iconPath(for: item) == path {
             let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ResultCellView
             cell?.iconView.image = image
         }
@@ -1169,7 +1251,7 @@ final class LauncherPanelController: NSObject {
         guard visible.length > 0 else { return true }   // not laid out yet
         let lower = max(0, visible.location - Layout.maxRows)
         let upper = min(results.count, NSMaxRange(visible) + Layout.maxRows)
-        return lower < upper && results[lower..<upper].contains { $0.bundlePath == path }
+        return lower < upper && results[lower..<upper].contains { iconPath(for: $0) == path }
     }
 
     // MARK: View construction
@@ -1415,6 +1497,10 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
             subtitle = commands.target(for: item)?.subtitle ?? ""
         case .calculation:
             subtitle = (calculation?.detail ?? "") + "  —  Return copies it"
+        case .setting:
+            subtitle = "System Settings"
+        case .web:
+            subtitle = webQuery?.subtitle ?? "Open URL in default browser"
         case .app:
             subtitle = (item.bundlePath as NSString).abbreviatingWithTildeInPath
         case .file, .folder:
@@ -1438,21 +1524,23 @@ extension LauncherPanelController: NSTableViewDataSource, NSTableViewDelegate {
             nameColor = colors.color(for: detail.category)
         }
         let query = highlightQuery
+        let skipHighlight = query.isEmpty || item.kind == .calculation || item.kind == .web
         cell.configure(
             title: title,
             // Worked out here, for the handful of rows on screen, so that
             // showing why a row matched adds nothing to the search itself.
-            highlights: query.isEmpty || item.kind == .calculation ? [] : highlighter.matchedRanges(query, in: item.name),
+            highlights: skipHighlight ? [] : highlighter.matchedRanges(query, in: item.name),
             subtitle: subtitle, badge: badge(forRow: row), name: nameColor, theme: colors,
             isRunning: item.kind == .app && runningAppPaths.contains(item.bundlePath)
         )
         // A stand-in of the right general kind until the real icon is read,
         // so rows never show an empty square.
-        if let icon = icons.cachedIcon(forPath: item.bundlePath) {
+        let path = iconPath(for: item)
+        if let icon = icons.cachedIcon(forPath: path) {
             cell.iconView.image = icon
         } else {
             cell.iconView.image = icons.placeholder(for: item.kind)
-            icons.load(path: item.bundlePath)
+            icons.load(path: path)
         }
         return cell
     }
@@ -1686,7 +1774,7 @@ private final class IconLoader {
         switch kind {
         case .folder: Self.folderIcon
         case .file: Self.fileIcon
-        case .app, .command, .calculation: Self.appIcon
+        case .app, .command, .calculation, .setting, .web: Self.appIcon
         }
     }
 

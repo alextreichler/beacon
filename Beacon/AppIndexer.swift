@@ -7,8 +7,9 @@ import Foundation
 struct AppItem: Sendable, Equatable {
     /// `.command` rows act on something that is running (quit an app, close a
     /// window) instead of opening something on disk; `.calculation` is the
-    /// answer to a sum typed into the search field.
-    enum Kind: Sendable { case app, folder, file, command, calculation }
+    /// answer to a sum typed into the search field; `.setting` opens a macOS
+    /// System Settings pane; `.web` opens a URL or web search in the browser.
+    enum Kind: Sendable { case app, folder, file, command, calculation, setting, web }
 
     let name: String
     let loweredName: String
@@ -65,16 +66,18 @@ final class AppIndexer {
     var onChange: (() -> Void)?
 
     private let roots: [String]
+    private let includeSystemPanes: Bool
     private var worker: IndexWorker?
 
-    init(roots: [String] = AppIndexer.defaultRoots) {
+    init(roots: [String] = AppIndexer.defaultRoots, includeSystemPanes: Bool = true) {
         self.roots = roots
+        self.includeSystemPanes = includeSystemPanes
     }
 
     /// Starts the FSEvents watcher and the initial scan. Returns immediately.
     func start() {
         guard worker == nil else { return }
-        let worker = IndexWorker(roots: roots) { [weak self] items in
+        let worker = IndexWorker(roots: roots, includeSystemPanes: includeSystemPanes) { [weak self] items in
             // Hop to the main queue (ordered, unlike unstructured Tasks) and swap
             // the whole array in one step.
             DispatchQueue.main.async {
@@ -103,6 +106,7 @@ final class AppIndexer {
 private final class IndexWorker: @unchecked Sendable {
     private let roots: [String]
     private let rootSet: Set<String>
+    private let includeSystemPanes: Bool
     /// `roots[i]` with symlinks resolved, for matching FSEvents paths.
     private let resolvedRoots: [String]
     private let queue = DispatchQueue(label: "beacon.indexer", qos: .userInitiated)
@@ -116,13 +120,18 @@ private final class IndexWorker: @unchecked Sendable {
     /// (e.g. /Applications/Vendor/Tool.app is depth 1).
     private static let maxFolderDepth = 2
 
-    init(roots: [String], publish: @escaping @Sendable (ContiguousArray<AppItem>) -> Void) {
+    init(
+        roots: [String],
+        includeSystemPanes: Bool,
+        publish: @escaping @Sendable (ContiguousArray<AppItem>) -> Void
+    ) {
         // FSEvents reports real paths (/private/tmp/x, never /tmp/x), so the prefix
         // test in `handleEvents` needs each root with symlinks resolved. Scanning
         // keeps the path as given, which is the one worth showing to the user.
         // realpath fails for a root that does not exist yet; that root is matched
         // as given and is still watched.
         self.roots = roots
+        self.includeSystemPanes = includeSystemPanes
         self.resolvedRoots = roots.map { root in
             guard let resolved = realpath(root, nil) else { return root }
             defer { free(resolved) }   // realpath(_, nil) mallocs its result
@@ -243,11 +252,17 @@ private final class IndexWorker: @unchecked Sendable {
         guard changed else { return }
 
         var merged = ContiguousArray<AppItem>()
-        merged.reserveCapacity(itemsByRoot.values.reduce(0) { $0 + $1.count })
+        let extraCount = includeSystemPanes ? SystemPanes.items.count : 0
+        merged.reserveCapacity(itemsByRoot.values.reduce(extraCount) { $0 + $1.count })
         var seenPaths = Set<String>()
         for root in roots {
             for item in itemsByRoot[root] ?? [] where seenPaths.insert(item.bundlePath).inserted {
                 merged.append(item)
+            }
+        }
+        if includeSystemPanes {
+            for pane in SystemPanes.items where seenPaths.insert(pane.bundlePath).inserted {
+                merged.append(pane)
             }
         }
         merged.sort {

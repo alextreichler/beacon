@@ -15,7 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private let indexer = AppIndexer()
-    private lazy var launcher = LauncherPanelController(indexer: indexer)
+    private let clipboard = ClipboardHistory()
+    private lazy var launcher = LauncherPanelController(indexer: indexer, clipboard: clipboard)
     private var hotkey: HotkeyManager?
     private var doubleTap: ModifierDoubleTap?
     private var doubleTapActive = false
@@ -31,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         indexer.onChange = { [weak self] in self?.launcher.indexDidChange() }
         indexer.start()
+        clipboard.start()
         launcher.prewarm()
 
         if !registerHotkey(Preferences.hotkey) {
@@ -58,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotkey?.unregister()
         doubleTap?.stop()
+        clipboard.stop()
         launcher.shutdown()
         indexer.stop()
     }

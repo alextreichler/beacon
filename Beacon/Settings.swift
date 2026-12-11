@@ -210,10 +210,14 @@ enum KeyBindings {
         ("⌥↑  ⌥↓", "Previous / next query in history"),
         ("⎋", "Close the preview or the launcher"),
         ("quit …  forcequit …", "List running apps; ↩ quits one"),
-        ("close …", "List open windows; ↩ closes one"),
+        ("close …  focus/win …", "List open windows; ↩ closes or switches to one"),
+        ("clip …", "Clipboard history; ↩ copies, ⌘Y previews"),
         ("eject  lock  sleep", "Eject a disk, lock the screen, sleep"),
-        ("emptytrash  dark", "Empty the Trash, switch dark mode"),
-        ("1920*1080  0xff<<4", "Sums; ↩ copies the answer"),
+        ("emptytrash  trash  dark", "Empty or browse Trash, switch dark mode"),
+        ("caffeinate  screensaver", "Keep Mac awake, start screen saver"),
+        ("uuid  ip", "Generate UUIDv4, copy local IP address"),
+        ("g …  ddg …  gh …", "Web search (or type https://… / localhost:…)"),
+        ("1920*1080  72f to c", "Sums, sizes & unit conversions; ↩ copies"),
     ]
 
     /// A two-column grid of the bindings, keys right-aligned.

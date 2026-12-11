@@ -7,8 +7,9 @@ A minimal, fast launcher and file browser for macOS, written in pure Swift and A
 - Type a path to browse files, newest first, with names coloured by type.
 - **Up/Down** to move, **Return** to open, **Escape** to dismiss.
 - Open the panel with nothing typed to see what you opened last.
-- Type `quit` or `close` to list running apps or open windows and shut them from the keyboard; `eject`, `lock`, `sleep`, `emptytrash` and `dark` do what they say.
-- Type a sum (`1920*1080`, `0xff << 4`) to get the answer.
+- Type `quit`, `close` or `focus` (`win`) to act on running apps or open windows; `clip` searches your clipboard history; `eject`, `lock`, `sleep`, `caffeinate`, `screensaver`, `trash`, `emptytrash`, `dark`, `uuid` and `ip` handle common system tasks.
+- Type a sum (`1920*1080`, `1_000_000`, `0xFF_00 << 4`, `512mb - 128mb`, `100 + 20%`) or unit conversion (`72f to c`, `10km to mi`, `150lb to kg`) to copy the answer.
+- Type a URL (`https://…`, `http://…`, `localhost:3000`) or search bang (`g …`, `ddg …`, `gh …`) to open it in your browser, or search macOS System Settings panes (`Wi-Fi`, `Bluetooth`, `Displays`, `Login Items`, …) directly.
 - Preview files with Quick Look, copy them or their path, drag them into other apps, move them to the Trash, or open them in Terminal or another app.
 - Newly installed or removed apps show up immediately; no restart or re-index needed.
 
@@ -20,11 +21,11 @@ Requires macOS 14 or later.
 
 The launcher behaves like a shell that starts in your home folder:
 
-- A bare word (`doc`) shows matching apps first, then matching files and folders in `~` (prefixed with `~/ · `), then files with that name anywhere in your home folder. Running apps carry a subtle dot under their icon.
+- A bare word (`doc`) shows matching apps and macOS System Settings panes (`Wi-Fi`, `Bluetooth`, `Displays`, `Privacy & Security`, `Login Items`, …) first, then matching files and folders in `~` (prefixed with `~/ · `), then files with that name anywhere in your home folder. Running apps carry a subtle dot under their icon.
 - Anything with a slash is a path: `Documents/inv` is relative to `~`, while `/usr/lo` and `~/Documents/` are absolute.
 - Keep typing to filter the current folder. Start the name with `.` to include hidden files.
 - A folder lists its most recently modified entries first.
-- The search-bar icon reflects the active mode (magnifying glass for search, folder when browsing a path, terminal for commands, equals for sums), and the status note beside it reports item counts, empty folders, loading folders and unmatched queries.
+- The search-bar icon reflects the active mode (magnifying glass for search, folder when browsing a path, terminal for commands, globe for URLs/web bangs, equals for sums), and the status note beside it reports item counts, empty folders, loading folders and unmatched queries.
 - File search uses Beacon's own index of file names in your home folder and does not depend on Spotlight. The index is built in the background the first time Beacon runs (the search field says "Indexing files…" until it is complete), saved, and from then on loaded at launch and brought up to date with whatever changed in between. Matches from other folders show which folder they are in.
 - The letters that matched are drawn heavier in each row.
 - When there are more rows than fit, the search field shows how many and the list scrolls.
@@ -59,13 +60,15 @@ With nothing typed, the panel lists the last eight apps and files you opened thr
 
 The first time Beacon reads Desktop, Documents or Downloads, macOS asks whether it may access that folder. Because the file index covers your home folder, expect those prompts shortly after the first launch. Hidden files, `~/Library`, and dependency or build folders such as `node_modules` are not indexed; you can leave out more folders under Settings > Files.
 
-### Sums
+### Sums, units and web links
 
-Type a calculation and its answer appears as the first row; **Return** copies it.
+Type a calculation or unit conversion and its answer appears as the first row; **Return** copies it.
 
-- Operators: `+ - * / %`, `^` or `**` for powers, parentheses, and `& | << >> ~` on whole numbers.
-- Numbers can be decimal, hex (`0xff`) or binary (`0b1010`), and can carry a size: `4gb / 512kb` (k, m, g and t are steps of 1024).
-- Whole-number answers are also shown with thousands separators and in hex.
+- Operators: `+ - * / %`, `^` or `**` for powers, parentheses, postfix `%` (`50%`, `200 * 15%`, `100 + 20%`, `15% of 200`), and `& | << >> ~` on whole numbers.
+- Numbers can use `_` digit separators (`1_000_000`, `0xFF_00`), hex (`0xff`) or binary (`0b1010`), and size units (`512mb - 128mb`, `4gb / 512kb`; k, m, g and t are steps of 1024).
+- Whole-number answers are shown with thousands separators and in hex; expressions with size units also display a human-readable size (`384 MiB`).
+- Unit conversions: `72f to c`, `20c to f`, `10km to mi`, `5mi in km`, `150lb to kg`, `70kg -> lb`.
+- URLs & web search bangs: type `https://…`, `http://…` or `localhost:3000` to open directly in your default browser, or `g <query>` (Google), `ddg <query>` (DuckDuckGo) and `gh <query>` (GitHub).
 
 ### Commands
 
@@ -76,16 +79,24 @@ A few words turn the launcher into a list of things to act on:
 | `quit` | Running apps | Quits the selected one |
 | `forcequit` | Running apps | Force-quits it; unsaved changes are lost |
 | `close` | Open windows across all apps | Closes the selected one |
+| `focus` / `win` | Open windows across all apps | Raises and activates the selected window |
+| `clip` | Last 50 in-memory clipboard entries | Copies the entry back (`Space` / `⌘Y` previews files and text) |
 | `eject` | External disks and mounted disk images | Ejects it |
+| `caffeinate` | | Toggles native macOS sleep prevention on or off |
+| `trash` | | Jumps straight to `~/.Trash/` |
+| `screensaver` | | Starts the macOS screen saver |
+| `uuid` | | Generates and copies a UUIDv4 |
+| `ip` | Active local IPv4 / IPv6 addresses | Copies the selected address |
 | `lock` | | Locks the screen |
 | `sleep` | | Puts the Mac to sleep |
 | `emptytrash` | | Asks Finder to empty the Trash |
 | `dark` | | Switches macOS between light and dark |
 
-- Keep typing to narrow a list (`quit saf`, `close inbox`).
+- Keep typing to narrow a list (`quit saf`, `close inbox`, `focus term`, `clip invoice`).
 - The `quit`, `forcequit`, `close` and `eject` lists stay open so you can deal with several in a row; press **Escape** when done.
 - `quit` and `close` are the polite versions: an app or window with unsaved changes will still ask before closing.
-- `close` needs the Accessibility permission (the same one double-tap uses), and offers to open the setting if it is missing.
+- `close` and `focus`/`win` need the Accessibility permission (the same one double-tap uses), and offer to open the setting if it is missing.
+- `clip` keeps entries strictly in memory (never written to disk) and skips password-manager/concealed and transient pasteboard items.
 - `emptytrash` and `dark` work by asking Finder and System Events, so macOS asks once whether Beacon may control them.
 
 ### Editing keys
@@ -171,8 +182,11 @@ make install SIGN="Apple Development: Your Name (TEAMID)"
 | `Beacon/Settings.swift` | Saved preferences and the settings window |
 | `Beacon/Theme.swift` | Themes and their colour palettes |
 | `Beacon/FileBrowser.swift` | Folder listing for browse mode |
-| `Beacon/Commands.swift` | `quit`, `close`, `eject` and the other commands |
+| `Beacon/Commands.swift` | `quit`, `close`, `focus`, `clip`, `caffeinate`, `uuid`, `ip` and the other commands |
+| `Beacon/SystemPanes.swift` | Built-in macOS 14+ System Settings deep links |
+| `Beacon/WebQuery.swift` | Direct URL (`https://…`, `localhost:…`) and web search bang (`g`, `ddg`, `gh`) parsing |
+| `Beacon/ClipboardHistory.swift` | Lightweight in-memory clipboard history with Quick Look preview support |
 | `Beacon/FileSearch.swift` | File-name index of the home folder, saved between launches, and search over it |
-| `Beacon/Calculator.swift` | Works out sums typed into the search field |
+| `Beacon/Calculator.swift` | Works out sums, byte sizes and unit conversions typed into the search field |
 | `tools/SelfTest.swift` | Key-press driven checks, run by `make test` |
 | `tools/make-icon.swift` | Renders the app icon |

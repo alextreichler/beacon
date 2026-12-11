@@ -1,16 +1,30 @@
 import AppKit
 import ApplicationServices
+import Darwin
+import IOKit.pwr_mgt
 
 /// A query that is a command rather than a search:
 ///
-///     "quit"  / "quit saf"    -> running apps, Return quits one
-///     "forcequit"             -> the same list, Return force-quits
-///     "close" / "close inbox" -> open windows, Return closes one
-///     "eject"                 -> external disks and disk images
-///     "lock", "sleep", "emptytrash", "dark" -> a single row that does it
+///     "quit"  / "quit saf"      -> running apps, Return quits one
+///     "forcequit"               -> the same list, Return force-quits
+///     "close" / "close inbox"   -> open windows, Return closes one
+///     "focus" / "win"           -> open windows, Return raises and activates one
+///     "eject"                   -> external disks and disk images
+///     "clip"  / "clip foo"      -> in-memory clipboard history
+///     "lock", "sleep", "emptytrash", "dark", "caffeinate", "trash",
+///     "screensaver", "uuid", "ip" -> built-in system actions
 struct CommandQuery: Equatable {
     enum Verb: String, CaseIterable {
-        case quit, forcequit, close, eject, lock, sleep, emptytrash, dark
+        case quit, forcequit, close, focus, eject, lock, sleep, emptytrash, dark
+        case caffeinate, trash, screensaver, uuid, ip, clip
+
+        /// Strings that invoke this verb in the search field.
+        var aliases: [String] {
+            switch self {
+            case .focus: ["focus", "win"]
+            default: [rawValue]
+            }
+        }
 
         /// Whether the rows are apps, so the list should follow apps exiting.
         var listsApplications: Bool { self == .quit || self == .forcequit }
@@ -25,15 +39,17 @@ struct CommandQuery: Equatable {
     init?(_ query: String) {
         let lowered = query.lowercased()
         for verb in Verb.allCases {
-            if lowered == verb.rawValue {
-                self.verb = verb
-                self.filter = ""
-                return
-            }
-            if lowered.hasPrefix(verb.rawValue + " ") {
-                self.verb = verb
-                self.filter = String(query.dropFirst(verb.rawValue.count + 1))
-                return
+            for alias in verb.aliases {
+                if lowered == alias {
+                    self.verb = verb
+                    self.filter = ""
+                    return
+                }
+                if lowered.hasPrefix(alias + " ") {
+                    self.verb = verb
+                    self.filter = String(query.dropFirst(alias.count + 1))
+                    return
+                }
             }
         }
         return nil
@@ -51,6 +67,8 @@ struct CommandTarget {
     /// True for lists worked through one after another (quit, close); false
     /// for one-off actions, after which the launcher closes.
     var keepsOpen = true
+    /// Optional Quick Look preview URL (e.g. clipboard history files/text).
+    var previewURL: (() -> URL?)? = nil
     let perform: () -> Void
 }
 
@@ -60,6 +78,10 @@ final class CommandProvider {
     /// A list that is gathered in the background (open windows) has arrived,
     /// or changed; ask for the results again.
     var onUpdate: (() -> Void)?
+    /// Replaces the launcher search query (e.g. `trash` jumps to `~/.Trash/`).
+    var onSetQuery: ((String) -> Void)?
+    /// Shared in-memory clipboard history, surfaced by the `clip` command.
+    var clipboard: ClipboardHistory?
 
     private(set) var targets: [CommandTarget] = []
     private var listedVerb: CommandQuery.Verb?
@@ -67,10 +89,22 @@ final class CommandProvider {
     private var matcher = FuzzyMatcher()
     /// Counts list rebuilds, so a background answer for an old list is dropped.
     private var generation = 0
+    /// Active IOKit sleep-prevention assertion, or 0 when caffeinate is off.
+    private var caffeinateAssertion: IOPMAssertionID = 0
+
+    var isCaffeinateActive: Bool { caffeinateAssertion != 0 }
 
     /// Forget the cached list, so the next query reads the current state.
     func invalidate() {
         listedVerb = nil
+    }
+
+    /// Releases any held system assertion before the app exits.
+    func shutdown() {
+        if caffeinateAssertion != 0 {
+            IOPMAssertionRelease(caffeinateAssertion)
+            caffeinateAssertion = 0
+        }
     }
 
     /// The list is built once per verb and then only filtered while typing:
@@ -83,7 +117,8 @@ final class CommandProvider {
             switch query.verb {
             case .quit: listRunningApplications(force: false)
             case .forcequit: listRunningApplications(force: true)
-            case .close: loadOpenWindows()
+            case .close: loadOpenWindows(mode: .close)
+            case .focus: loadOpenWindows(mode: .focus)
             case .eject: listEjectableVolumes()
             case .lock:
                 single("Lock Screen", "Locks this Mac straight away", "Lock") { Self.lockScreen() }
@@ -100,6 +135,31 @@ final class CommandProvider {
                         "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode",
                     ])
                 }
+            case .caffeinate:
+                listCaffeinateToggle()
+            case .trash:
+                add("Trash", iconPath: NSHomeDirectory() + "/.Trash", CommandTarget(
+                    subtitle: "Browse ~/.Trash/", actionTitle: "Open Trash", keepsOpen: true
+                ) { [weak self] in
+                    self?.onSetQuery?("~/.Trash/")
+                })
+            case .screensaver:
+                single("Start Screen Saver", "Starts the macOS screen saver", "Start") {
+                    Self.run("/usr/bin/open", ["-a", "ScreenSaverEngine"])
+                }
+            case .uuid:
+                let value = UUID().uuidString.lowercased()
+                add(value, iconPath: "/System/Applications/Utilities/Terminal.app", CommandTarget(
+                    subtitle: "UUIDv4 — Return copies it", actionTitle: "Copy UUID", keepsOpen: false
+                ) { [weak self] in
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(value, forType: .string)
+                    self?.invalidate()
+                })
+            case .ip:
+                listLocalIPAddresses()
+            case .clip:
+                listClipboardEntries()
             }
             listedVerb = query.verb
         }
@@ -112,16 +172,17 @@ final class CommandProvider {
         targets.indices.contains(item.tag) ? targets[item.tag] : nil
     }
 
-    private func add(_ name: String, iconPath: String, _ target: CommandTarget) {
+    private func add(_ name: String, iconPath: String, alternates: [String] = [], _ target: CommandTarget) {
         listing.append(AppItem(
-            name: name, bundlePath: iconPath, lastModified: .distantPast, kind: .command, tag: targets.count
+            name: name, bundlePath: iconPath, lastModified: .distantPast,
+            kind: .command, tag: targets.count, alternates: alternates
         ))
         targets.append(target)
     }
 
     /// A command that is one action rather than a list.
     private func single(_ name: String, _ subtitle: String, _ actionTitle: String, _ perform: @escaping () -> Void) {
-        add(name, iconPath: "/System/Applications/System Settings.app",
+        add(name, iconPath: SystemPanes.iconPath,
             CommandTarget(subtitle: subtitle, actionTitle: actionTitle, keepsOpen: false, perform: perform))
     }
 
@@ -146,6 +207,158 @@ final class CommandProvider {
             _ = unsafeBitCast(symbol, to: LockFunction.self)()
         } else {
             run("/usr/bin/pmset", ["displaysleepnow"])
+        }
+    }
+
+    // MARK: Caffeinate
+
+    private func listCaffeinateToggle() {
+        if isCaffeinateActive {
+            single(
+                "Allow Mac to Sleep",
+                "Caffeinate is active — Return stops preventing display and idle sleep",
+                "Disable"
+            ) { [weak self] in
+                self?.toggleCaffeinate()
+            }
+        } else {
+            single(
+                "Keep Mac Awake",
+                "Prevents display and idle sleep until toggled off",
+                "Enable"
+            ) { [weak self] in
+                self?.toggleCaffeinate()
+            }
+        }
+    }
+
+    private func toggleCaffeinate() {
+        if caffeinateAssertion != 0 {
+            IOPMAssertionRelease(caffeinateAssertion)
+            caffeinateAssertion = 0
+        } else {
+            var id: IOPMAssertionID = 0
+            let status = IOPMAssertionCreateWithName(
+                "PreventUserIdleDisplaySleep" as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Beacon caffeinate" as CFString,
+                &id
+            )
+            if status == kIOReturnSuccess {
+                caffeinateAssertion = id
+            } else {
+                NSLog("Beacon: IOPMAssertionCreateWithName failed with status %d", status)
+            }
+        }
+        invalidate()
+    }
+
+    // MARK: IP Addresses
+
+    private struct LocalAddress {
+        let address: String
+        let interface: String
+        let isIPv6: Bool
+        let priority: Int
+    }
+
+    private func listLocalIPAddresses() {
+        let addresses = Self.localIPAddresses()
+        let icon = "/System/Applications/Utilities/Terminal.app"
+        if addresses.isEmpty {
+            add("127.0.0.1", iconPath: icon, CommandTarget(
+                subtitle: "Loopback (no active network interface) — Return copies it",
+                actionTitle: "Copy IP", keepsOpen: false
+            ) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("127.0.0.1", forType: .string)
+            })
+            return
+        }
+        for entry in addresses {
+            let family = entry.isIPv6 ? "IPv6" : "IPv4"
+            add(entry.address, iconPath: icon, alternates: [entry.interface, family], CommandTarget(
+                subtitle: "Local \(family) (\(entry.interface)) — Return copies it",
+                actionTitle: "Copy IP", keepsOpen: false
+            ) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(entry.address, forType: .string)
+            })
+        }
+    }
+
+    private static func localIPAddresses() -> [LocalAddress] {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
+        defer { freeifaddrs(first) }
+
+        var found: [LocalAddress] = []
+        var seen = Set<String>()
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        while let iface = current {
+            defer { current = iface.pointee.ifa_next }
+            let flags = Int32(iface.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0,
+                  let addr = iface.pointee.ifa_addr else { continue }
+            let family = Int32(addr.pointee.sa_family)
+            guard family == AF_INET || family == AF_INET6 else { continue }
+            let name = String(cString: iface.pointee.ifa_name)
+            // Skip Apple peer-to-peer / internal virtual links.
+            if name.hasPrefix("awdl") || name.hasPrefix("llw") || name.hasPrefix("anpi") { continue }
+
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            let formatted: String?
+            if family == AF_INET {
+                var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                formatted = inet_ntop(AF_INET, &sin, &buffer, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) }
+            } else {
+                var sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                formatted = inet_ntop(AF_INET6, &sin6, &buffer, socklen_t(INET6_ADDRSTRLEN)).map { String(cString: $0) }
+            }
+            guard let ip = formatted, !ip.isEmpty else { continue }
+            let isIPv6 = family == AF_INET6
+            let isLinkLocal = isIPv6 ? ip.lowercased().hasPrefix("fe80:") : ip.hasPrefix("169.254.")
+            if isLinkLocal { continue }
+            guard seen.insert("\(name)|\(ip)").inserted else { continue }
+
+            let ifaceRank: Int
+            if name == "en0" { ifaceRank = 0 }
+            else if name.hasPrefix("en") { ifaceRank = 1 }
+            else if name.hasPrefix("bridge") { ifaceRank = 3 }
+            else { ifaceRank = 2 }
+            let priority = (isIPv6 ? 10 : 0) + ifaceRank
+            found.append(LocalAddress(address: ip, interface: name, isIPv6: isIPv6, priority: priority))
+        }
+        return found.sorted {
+            if $0.priority != $1.priority { return $0.priority < $1.priority }
+            return $0.interface < $1.interface
+        }
+    }
+
+    // MARK: Clipboard
+
+    private func listClipboardEntries() {
+        guard let clipboard else { return }
+        clipboard.pollNow()
+        let entries = clipboard.entries
+        let now = Date()
+        for entry in entries {
+            let previewURL: () -> URL? = { [weak clipboard] in
+                clipboard?.previewURL(for: entry)
+            }
+            add(
+                entry.title,
+                iconPath: entry.iconPath,
+                alternates: entry.searchAlternates,
+                CommandTarget(
+                    subtitle: entry.subtitle(relativeTo: now),
+                    actionTitle: "Copy",
+                    keepsOpen: false,
+                    previewURL: previewURL
+                ) { [weak clipboard] in
+                    clipboard?.copy(entry)
+                }
+            )
         }
     }
 
@@ -211,26 +424,43 @@ final class CommandProvider {
         }
     }
 
-    // MARK: Close
+    // MARK: Windows (close & focus)
 
-    /// One closable window, as gathered on a background thread.
-    private struct WindowInfo: @unchecked Sendable {
-        let title: String
-        let closeButton: AXUIElement
+    private enum WindowMode {
+        case close
+        case focus
+
+        var verb: CommandQuery.Verb {
+            switch self {
+            case .close: .close
+            case .focus: .focus
+            }
+        }
     }
 
-    /// Reading and closing other apps' windows goes through the Accessibility
-    /// API, which needs the user's permission (the same one double-tap uses).
-    /// Without it, the list is a single row that opens the right settings page.
+    /// One window gathered on a background thread.
+    private struct WindowInfo: @unchecked Sendable {
+        let title: String
+        let window: AXUIElement
+        let closeButton: AXUIElement?
+    }
+
+    /// Reading, focusing and closing other apps' windows goes through the
+    /// Accessibility API, which needs the user's permission (the same one
+    /// double-tap uses). Without it, the list is a single row that opens the
+    /// right settings page.
     ///
     /// Each app is asked for its windows by a message that the app has to
     /// answer, and one that is busy can take a while. So the apps are asked
     /// all at once on background threads, and the rows appear when the
     /// answers are in (`onUpdate`), leaving typing unaffected.
-    private func loadOpenWindows() {
+    private func loadOpenWindows(mode: WindowMode) {
         guard AXIsProcessTrusted() else {
+            let reason = mode == .close
+                ? "Beacon needs it to see and close other apps' windows. Press Return to open the setting."
+                : "Beacon needs it to see and switch to other apps' windows. Press Return to open the setting."
             add("Allow Accessibility access to list windows", iconPath: Bundle.main.bundlePath, CommandTarget(
-                subtitle: "Beacon needs it to see and close other apps' windows. Press Return to open the setting.",
+                subtitle: reason,
                 actionTitle: "Open Settings", keepsOpen: false
             ) {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility") {
@@ -245,25 +475,55 @@ final class CommandProvider {
         }
         let processIDs = applications.map(\.pid)
         let expected = generation
+        let requireCloseButton = (mode == .close)
         DispatchQueue.global(qos: .userInitiated).async {
             let gathered = WindowLists(count: processIDs.count)
             DispatchQueue.concurrentPerform(iterations: processIDs.count) { index in
-                gathered.set(Self.closableWindows(of: processIDs[index]), at: index)
+                gathered.set(
+                    Self.openWindows(of: processIDs[index], requireCloseButton: requireCloseButton),
+                    at: index
+                )
             }
             RunLoop.main.perform(inModes: [.common]) {
                 MainActor.assumeIsolated {
-                    guard self.generation == expected, self.listedVerb == .close else { return }
+                    guard self.generation == expected, self.listedVerb == mode.verb else { return }
                     for (application, windows) in zip(applications, gathered.lists) {
                         for window in windows {
-                            // Pressing the red button, exactly as a click would: the app
-                            // can still ask about unsaved changes.
-                            self.add(
-                                window.title.isEmpty ? "\(application.name) window" : window.title,
-                                iconPath: application.path,
-                                CommandTarget(subtitle: "\(application.name) — close window", actionTitle: "Close Window") {
-                                    AXUIElementPerformAction(window.closeButton, kAXPressAction as CFString)
-                                }
-                            )
+                            let title = window.title.isEmpty ? "\(application.name) window" : window.title
+                            switch mode {
+                            case .close:
+                                guard let closeButton = window.closeButton else { continue }
+                                // Pressing the red button, exactly as a click would: the app
+                                // can still ask about unsaved changes.
+                                self.add(
+                                    title,
+                                    iconPath: application.path,
+                                    alternates: [application.name],
+                                    CommandTarget(subtitle: "\(application.name) — close window", actionTitle: "Close Window") {
+                                        AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+                                    }
+                                )
+                            case .focus:
+                                let pid = application.pid
+                                let targetWindow = window.window
+                                self.add(
+                                    title,
+                                    iconPath: application.path,
+                                    alternates: [application.name],
+                                    CommandTarget(
+                                        subtitle: "\(application.name) — switch to window",
+                                        actionTitle: "Switch to Window",
+                                        keepsOpen: false
+                                    ) {
+                                        if (Self.attribute(targetWindow, kAXMinimizedAttribute) as? Bool) == true {
+                                            AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                                        }
+                                        AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+                                        AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+                                        NSRunningApplication(processIdentifier: pid)?.activate()
+                                    }
+                                )
+                            }
                         }
                     }
                     self.onUpdate?()
@@ -294,15 +554,22 @@ final class CommandProvider {
         }
     }
 
-    nonisolated private static func closableWindows(of processID: pid_t) -> [WindowInfo] {
+    nonisolated private static func openWindows(of processID: pid_t, requireCloseButton: Bool) -> [WindowInfo] {
         let element = AXUIElementCreateApplication(processID)
         // An app that is hung gets this long, not the default six seconds.
         AXUIElementSetMessagingTimeout(element, 0.25)
         guard let windows = attribute(element, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
         return windows.compactMap { window in
-            // No close button means it is not a closable window (a sheet, a palette).
-            guard let closeButton = self.element(window, kAXCloseButtonAttribute) else { return nil }
-            return WindowInfo(title: (attribute(window, kAXTitleAttribute) as? String) ?? "", closeButton: closeButton)
+            let closeButton = self.element(window, kAXCloseButtonAttribute)
+            if requireCloseButton {
+                // No close button means it is not a closable window (a sheet, a palette).
+                guard closeButton != nil else { return nil }
+            } else {
+                let subrole = attribute(window, kAXSubroleAttribute) as? String
+                guard closeButton != nil || subrole == (kAXStandardWindowSubrole as String) else { return nil }
+            }
+            let title = (attribute(window, kAXTitleAttribute) as? String) ?? ""
+            return WindowInfo(title: title, window: window, closeButton: closeButton)
         }
     }
 
